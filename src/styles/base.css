@@ -19,7 +19,7 @@ body {
 
 body {
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 13.5px;
   line-height: 1.5;
   color: var(--text-primary);
   background-color: var(--bg-canvas);
@@ -67,13 +67,13 @@ button {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 28px;
-  padding: 0 10px;
+  height: 30px;
+  padding: 0 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   box-shadow: 0 1px 1px rgba(28, 32, 38, 0.02);
   transition: background-color 0.14s cubic-bezier(0.2, 0, 0, 1),
@@ -197,8 +197,8 @@ button {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   border-radius: 4.5px;
   border: 1.5px solid #c9c3b8;
   background: var(--bg-surface);

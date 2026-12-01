@@ -5,6 +5,7 @@ import {
   formatDailyTaskLine,
   formatWeeklyFocusLine,
   isBlankOrBarePrefix,
+  normalizeMemoBulletInput,
   parseMemoLine,
   parseShorthandTask,
   parseTimePart,
@@ -181,18 +182,47 @@ describe('classifyQuickLine', () => {
 
   it('skips saving unchanged memo edits so legacy @time text is not activated', () => {
     const legacyLine = formatDailyMemoLine({ content: '开会@9:00', reminderTime: null });
-    expect(legacyLine).toBe('- 开会@9:00');
-    expect(resolveEditedMemo('- 开会@9:00', legacyLine)).toEqual({ action: 'unchanged' });
-    expect(resolveEditedMemo(' - 开会@9:00 ', legacyLine)).toEqual({ action: 'unchanged' });
+    expect(legacyLine).toBe('· 开会@9:00');
+    expect(resolveEditedMemo('· 开会@9:00', legacyLine)).toEqual({ action: 'unchanged' });
+    expect(resolveEditedMemo(' · 开会@9:00 ', legacyLine)).toEqual({ action: 'unchanged' });
 
     // Only when user modifies text does it parse & activate reminder
-    expect(resolveEditedMemo('- 开会 @9:00', legacyLine)).toEqual({
+    expect(resolveEditedMemo('· 开会 @9:00', legacyLine)).toEqual({
       action: 'save',
       content: '开会',
       reminderTime: '09:00',
     });
+    expect(resolveEditedMemo('· ', legacyLine)).toEqual({ action: 'blank' });
     expect(resolveEditedMemo('- ', legacyLine)).toEqual({ action: 'blank' });
-    expect(resolveEditedMemo('- 开会 @25:00', legacyLine).action).toBe('error');
+    expect(resolveEditedMemo('· 开会 @25:00', legacyLine).action).toBe('error');
+  });
+
+  it('supports · and • memo prefixes and converts leading - space into · space', () => {
+    expect(classifyQuickLine('· 备忘内容 @14:30')).toEqual({
+      kind: 'memo',
+      content: '备忘内容',
+      reminderTime: '14:30',
+    });
+    expect(classifyQuickLine('• 兼容圆点备忘')).toEqual({
+      kind: 'memo',
+      content: '兼容圆点备忘',
+      reminderTime: null,
+    });
+    expect(normalizeMemoBulletInput('- 测试')).toEqual({ value: '· 测试', changed: true });
+    expect(normalizeMemoBulletInput('- ')).toEqual({ value: '· ', changed: true });
+    expect(normalizeMemoBulletInput('－ 全角')).toEqual({ value: '· 全角', changed: true });
+    expect(normalizeMemoBulletInput('  - 带缩进')).toEqual({ value: '  · 带缩进', changed: true });
+    expect(normalizeMemoBulletInput('-\u3000全角空格')).toEqual({
+      value: '· 全角空格',
+      changed: true,
+    });
+    expect(normalizeMemoBulletInput('- 采购清单 @18:00')).toEqual({
+      value: '· 采购清单 @18:00',
+      changed: true,
+    });
+    expect(normalizeMemoBulletInput('-')).toEqual({ value: '-', changed: false });
+    expect(normalizeMemoBulletInput('-未加空格')).toEqual({ value: '-未加空格', changed: false });
+    expect(normalizeMemoBulletInput('· A - B')).toEqual({ value: '· A - B', changed: false });
   });
 });
 
@@ -247,8 +277,11 @@ describe('isBlankOrBarePrefix & daily formatters', () => {
     expect(isBlankOrBarePrefix('[]')).toBe(true);
     expect(isBlankOrBarePrefix('- ')).toBe(true);
     expect(isBlankOrBarePrefix('－ ')).toBe(true);
+    expect(isBlankOrBarePrefix('· ')).toBe(true);
+    expect(isBlankOrBarePrefix('• ')).toBe(true);
     expect(isBlankOrBarePrefix('【】9')).toBe(false);
     expect(isBlankOrBarePrefix('- 备忘')).toBe(false);
+    expect(isBlankOrBarePrefix('· 备忘')).toBe(false);
   });
 
   it('round-trips DailyTask and DailyMemo formatting cleanly', () => {
@@ -277,10 +310,10 @@ describe('isBlankOrBarePrefix & daily formatters', () => {
     ).toBe('【x】14:00-15:00｜周会');
 
     expect(formatDailyMemoLine({ content: '记得带会议纪要', reminderTime: null })).toBe(
-      '- 记得带会议纪要'
+      '· 记得带会议纪要'
     );
     expect(formatDailyMemoLine({ content: '开会', reminderTime: '09:00' })).toBe(
-      '- 开会 @09:00'
+      '· 开会 @09:00'
     );
   });
 });

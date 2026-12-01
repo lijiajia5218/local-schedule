@@ -3,6 +3,7 @@ import { computed, nextTick, ref } from 'vue';
 import { Bell, Trash2 } from 'lucide-vue-next';
 import { useDragReorder } from '@/composables/useDragReorder';
 import type { WeekDayMeta } from '@/core/dateUtils';
+import { applyMemoBulletToInput } from '@/core/memoInputHelper';
 import {
   classifyQuickLine,
   formatDailyMemoLine,
@@ -27,12 +28,14 @@ const isQuickTyping = ref(false);
 const quickDraft = ref('');
 const quickError = ref('');
 const quickInputRef = ref<HTMLInputElement | null>(null);
+const isQuickComposing = ref(false);
 
 const editingMemoId = ref<string | null>(null);
 const editMemoOriginalDraft = ref('');
 const editMemoDraft = ref('');
 const editMemoError = ref('');
 const editInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
+const isEditComposing = ref(false);
 
 const { draggingId, dropIndicator, onRowPointerDown } = useDragReorder({
   getItemIds: () => memos.value.map((m) => m.id),
@@ -57,7 +60,7 @@ function resolveEditInput(): HTMLInputElement | null {
 async function handleBlankClick(): Promise<void> {
   if (editingMemoId.value) return;
   isQuickTyping.value = true;
-  quickDraft.value = '- ';
+  quickDraft.value = '· ';
   quickError.value = '';
   await nextTick();
   focusElAtEnd(quickInputRef.value);
@@ -67,6 +70,23 @@ function closeQuickInput(): void {
   isQuickTyping.value = false;
   quickDraft.value = '';
   quickError.value = '';
+  isQuickComposing.value = false;
+}
+
+function handleQuickInput(e: Event): void {
+  quickError.value = '';
+  const inputEvent = e as InputEvent;
+  if (isQuickComposing.value || inputEvent.isComposing) return;
+  applyMemoBulletToInput(quickInputRef.value, quickDraft.value, (next) => {
+    quickDraft.value = next;
+  });
+}
+
+function handleQuickCompositionEnd(): void {
+  isQuickComposing.value = false;
+  applyMemoBulletToInput(quickInputRef.value, quickDraft.value, (next) => {
+    quickDraft.value = next;
+  });
 }
 
 async function commitQuickInput(keepOpen: boolean): Promise<void> {
@@ -108,7 +128,7 @@ async function commitQuickInput(keepOpen: boolean): Promise<void> {
 
   quickError.value = '';
   if (keepOpen) {
-    quickDraft.value = '- ';
+    quickDraft.value = '· ';
     await nextTick();
     focusElAtEnd(quickInputRef.value);
   } else {
@@ -141,6 +161,23 @@ function cancelEditMemo(): void {
   editMemoOriginalDraft.value = '';
   editMemoDraft.value = '';
   editMemoError.value = '';
+  isEditComposing.value = false;
+}
+
+function handleEditInput(e: Event): void {
+  editMemoError.value = '';
+  const inputEvent = e as InputEvent;
+  if (isEditComposing.value || inputEvent.isComposing) return;
+  applyMemoBulletToInput(resolveEditInput(), editMemoDraft.value, (next) => {
+    editMemoDraft.value = next;
+  });
+}
+
+function handleEditCompositionEnd(): void {
+  isEditComposing.value = false;
+  applyMemoBulletToInput(resolveEditInput(), editMemoDraft.value, (next) => {
+    editMemoDraft.value = next;
+  });
 }
 
 async function handleEditEnter(memo: DailyMemo): Promise<void> {
@@ -226,8 +263,10 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
             type="text"
             class="doc-line-input"
             :class="{ 'has-error': Boolean(editMemoError) }"
-            placeholder="- 备忘内容"
-            @input="editMemoError = ''"
+            placeholder="· 备忘内容"
+            @compositionstart="isEditComposing = true"
+            @compositionend="handleEditCompositionEnd()"
+            @input="handleEditInput($event)"
             @keydown.enter.prevent="handleEditEnter(memo)"
             @keydown.esc.stop="cancelEditMemo()"
             @blur="handleEditBlur(memo)"
@@ -236,7 +275,7 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
         </div>
 
         <template v-else>
-          <span class="memo-dot">-</span>
+          <span class="memo-dot">·</span>
           <span class="memo-text" @dblclick.stop="startEditMemo(memo)">
             <span>{{ memo.content }}</span>
             <span
@@ -270,8 +309,10 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
         type="text"
         class="doc-line-input"
         :class="{ 'has-error': Boolean(quickError) }"
-        placeholder="- 备忘内容"
-        @input="quickError = ''"
+        placeholder="· 备忘内容"
+        @compositionstart="isQuickComposing = true"
+        @compositionend="handleQuickCompositionEnd()"
+        @input="handleQuickInput($event)"
         @keydown.enter.prevent="handleQuickEnter()"
         @keydown.esc.stop="closeQuickInput()"
         @blur="handleQuickBlur()"
@@ -280,7 +321,7 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
     </div>
 
     <div v-else class="blank-affordance">
-      <span>- </span>
+      <span>· </span>
     </div>
   </div>
 </template>
@@ -288,10 +329,10 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
 <style scoped>
 .memo-cell {
   min-width: 0;
-  padding: 7px 8px 8px;
+  padding: 9px 10px 10px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   background: var(--bg-surface-memo);
   border-right: 1px solid var(--border-subtle);
   cursor: text;
@@ -316,19 +357,19 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .memo-row {
   position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 5px;
-  padding: 3px 6px;
-  border-radius: var(--radius-xs);
-  font-size: 11.5px;
-  line-height: 1.44;
-  color: var(--text-secondary);
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  line-height: 1.54;
+  color: var(--text-memo);
   cursor: grab;
   transition: background-color 0.12s ease;
 }
@@ -351,9 +392,10 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
 }
 
 .memo-dot {
-  color: var(--text-tertiary);
-  font-weight: 600;
-  line-height: 1.4;
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 16px;
+  line-height: 1.2;
   flex-shrink: 0;
 }
 
@@ -371,14 +413,14 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 0 5px;
-  height: 16px;
+  padding: 0 6px;
+  height: 18px;
   border-radius: var(--radius-xs);
   background: var(--warning-soft);
   border: 1px solid var(--warning-border);
   color: var(--warning);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
   line-height: 1;
 }
@@ -422,8 +464,8 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
   border: none;
   background: transparent;
   padding: 1px 0;
-  font-size: 11.5px;
-  line-height: 1.4;
+  font-size: 12.5px;
+  line-height: 1.45;
   color: var(--text-primary);
   outline: none;
 }
@@ -438,7 +480,7 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
 
 .doc-feedback {
   margin: 2px 0 0;
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1.3;
   color: var(--text-tertiary);
 }
@@ -450,7 +492,7 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
 .blank-affordance {
   margin-top: auto;
   padding: 3px 4px 0;
-  font-size: 10.5px;
+  font-size: 11.5px;
   color: var(--text-placeholder);
   opacity: 0;
   transition: opacity 0.14s ease;

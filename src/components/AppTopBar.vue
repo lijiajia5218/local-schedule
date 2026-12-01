@@ -217,8 +217,8 @@ onUnmounted(() => {
             </div>
             <div class="pop-item">
               <span class="pop-tag memo">备忘</span>
-              <code>- 开会 @9:00</code>
-              <span class="pop-extra">@时间可选，到点前提醒</span>
+              <code>· 开会 @9:00</code>
+              <span class="pop-extra">输入 - 自动转为 ·，@时间可选</span>
             </div>
             <div class="pop-item">
               <span class="pop-tag focus">重点</span>
@@ -291,7 +291,7 @@ onUnmounted(() => {
 }
 
 .brand-title {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 650;
   letter-spacing: -0.015em;
   color: var(--text-primary);
@@ -313,7 +313,7 @@ onUnmounted(() => {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-sm);
   box-shadow: 0 1px 1px rgba(28, 32, 38, 0.02);
-  height: 28px;
+  height: 30px;
   padding: 0 2px;
 }
 
@@ -321,8 +321,8 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border: none;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -342,10 +342,10 @@ onUnmounted(() => {
 
 .period-label {
   padding: 0 8px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
-  min-width: 126px;
+  min-width: 132px;
   text-align: center;
   white-space: nowrap;
 }
@@ -367,13 +367,13 @@ onUnmounted(() => {
 }
 
 .seg-item {
-  height: 22px;
-  padding: 0 11px;
+  height: 24px;
+  padding: 0 12px;
   border: none;
   border-radius: 5px;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
   transition: all 0.14s ease;
@@ -435,8 +435,8 @@ onUnmounted(() => {
 }
 
 .help-btn {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   border-radius: var(--radius-sm);
 }
 

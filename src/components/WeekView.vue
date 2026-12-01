@@ -67,15 +67,15 @@ watch(
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px 20px 36px;
+  padding: 18px 16px 40px;
 }
 
 .week-stream {
-  max-width: 1400px;
+  max-width: 1680px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 20px;
 }
 
 .stream-edge {

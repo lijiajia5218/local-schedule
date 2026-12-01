@@ -10,6 +10,7 @@ import {
 } from 'lucide-vue-next';
 import { useDragReorder } from '@/composables/useDragReorder';
 import { formatFullDayLabel, isWeekendDate, todayStr } from '@/core/dateUtils';
+import { applyMemoBulletToInput } from '@/core/memoInputHelper';
 import {
   classifyQuickLine,
   formatDailyMemoLine,
@@ -38,6 +39,7 @@ const isTaskInlineOpen = ref(false);
 const taskInlineDraft = ref('');
 const taskInlineError = ref('');
 const taskInlineRef = ref<HTMLInputElement | null>(null);
+const isTaskInlineComposing = ref(false);
 
 const editingTaskId = ref<string | null>(null);
 const editTaskDraft = ref('');
@@ -48,12 +50,14 @@ const isMemoInlineOpen = ref(false);
 const newMemoText = ref('');
 const newMemoError = ref('');
 const memoInlineRef = ref<HTMLInputElement | null>(null);
+const isMemoInlineComposing = ref(false);
 
 const editingMemoId = ref<string | null>(null);
 const editMemoOriginalText = ref('');
 const editMemoText = ref('');
 const editMemoError = ref('');
 const editMemoRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
+const isEditMemoComposing = ref(false);
 
 const {
   draggingId: draggingTaskId,
@@ -103,6 +107,23 @@ function closeTaskInline(): void {
   isTaskInlineOpen.value = false;
   taskInlineDraft.value = '';
   taskInlineError.value = '';
+  isTaskInlineComposing.value = false;
+}
+
+function handleTaskInlineInput(e: Event): void {
+  taskInlineError.value = '';
+  const inputEvent = e as InputEvent;
+  if (isTaskInlineComposing.value || inputEvent.isComposing) return;
+  applyMemoBulletToInput(taskInlineRef.value, taskInlineDraft.value, (next) => {
+    taskInlineDraft.value = next;
+  });
+}
+
+function handleTaskInlineCompositionEnd(): void {
+  isTaskInlineComposing.value = false;
+  applyMemoBulletToInput(taskInlineRef.value, taskInlineDraft.value, (next) => {
+    taskInlineDraft.value = next;
+  });
 }
 
 async function commitTaskInline(keepOpen: boolean): Promise<void> {
@@ -213,7 +234,7 @@ async function handleEditTaskBlur(task: DailyTask): Promise<void> {
 async function openMemoInline(): Promise<void> {
   if (editingMemoId.value) return;
   isMemoInlineOpen.value = true;
-  newMemoText.value = '- ';
+  newMemoText.value = '· ';
   newMemoError.value = '';
   await nextTick();
   focusElAtEnd(memoInlineRef.value);
@@ -223,6 +244,23 @@ function closeMemoInline(): void {
   isMemoInlineOpen.value = false;
   newMemoText.value = '';
   newMemoError.value = '';
+  isMemoInlineComposing.value = false;
+}
+
+function handleNewMemoInput(e: Event): void {
+  newMemoError.value = '';
+  const inputEvent = e as InputEvent;
+  if (isMemoInlineComposing.value || inputEvent.isComposing) return;
+  applyMemoBulletToInput(memoInlineRef.value, newMemoText.value, (next) => {
+    newMemoText.value = next;
+  });
+}
+
+function handleNewMemoCompositionEnd(): void {
+  isMemoInlineComposing.value = false;
+  applyMemoBulletToInput(memoInlineRef.value, newMemoText.value, (next) => {
+    newMemoText.value = next;
+  });
 }
 
 async function commitNewMemo(keepOpen: boolean): Promise<void> {
@@ -257,13 +295,13 @@ async function commitNewMemo(keepOpen: boolean): Promise<void> {
         ? res.error
         : res.kind === 'task' && !res.parsed.ok
           ? res.parsed.error
-          : '请以「- 」开头记录备忘';
+          : '请以「· 」或「- 」开头记录备忘';
     return;
   }
 
   newMemoError.value = '';
   if (keepOpen) {
-    newMemoText.value = '- ';
+    newMemoText.value = '· ';
     await nextTick();
     focusElAtEnd(memoInlineRef.value);
   } else {
@@ -296,6 +334,23 @@ function cancelEditMemo(): void {
   editMemoOriginalText.value = '';
   editMemoText.value = '';
   editMemoError.value = '';
+  isEditMemoComposing.value = false;
+}
+
+function handleEditMemoInput(e: Event): void {
+  editMemoError.value = '';
+  const inputEvent = e as InputEvent;
+  if (isEditMemoComposing.value || inputEvent.isComposing) return;
+  applyMemoBulletToInput(resolveArrayRef(editMemoRef.value), editMemoText.value, (next) => {
+    editMemoText.value = next;
+  });
+}
+
+function handleEditMemoCompositionEnd(): void {
+  isEditMemoComposing.value = false;
+  applyMemoBulletToInput(resolveArrayRef(editMemoRef.value), editMemoText.value, (next) => {
+    editMemoText.value = next;
+  });
 }
 
 async function handleEditMemoEnter(memo: DailyMemo): Promise<void> {
@@ -475,7 +530,9 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
             class="doc-input"
             :class="{ 'has-error': Boolean(taskInlineError) }"
             placeholder="【】9-10｜周会"
-            @input="taskInlineError = ''"
+            @compositionstart="isTaskInlineComposing = true"
+            @compositionend="handleTaskInlineCompositionEnd()"
+            @input="handleTaskInlineInput($event)"
             @keydown.enter.prevent="handleTaskInlineEnter()"
             @keydown.esc.stop="closeTaskInline()"
             @blur="handleTaskInlineBlur()"
@@ -520,8 +577,10 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
                 type="text"
                 class="doc-input"
                 :class="{ 'has-error': Boolean(editMemoError) }"
-                placeholder="- 备忘内容"
-                @input="editMemoError = ''"
+                placeholder="· 备忘内容"
+                @compositionstart="isEditMemoComposing = true"
+                @compositionend="handleEditMemoCompositionEnd()"
+                @input="handleEditMemoInput($event)"
                 @keydown.enter.prevent="handleEditMemoEnter(memo)"
                 @keydown.esc.stop="cancelEditMemo()"
                 @blur="handleEditMemoBlur(memo)"
@@ -530,7 +589,7 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
             </div>
 
             <template v-else>
-              <span class="bullet">•</span>
+              <span class="bullet">·</span>
               <span class="memo-content" @dblclick.stop="startEditMemo(memo)">
                 <span>{{ memo.content }}</span>
                 <span
@@ -564,8 +623,10 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
             type="text"
             class="doc-input"
             :class="{ 'has-error': Boolean(newMemoError) }"
-            placeholder="- 备忘内容"
-            @input="newMemoError = ''"
+            placeholder="· 备忘内容"
+            @compositionstart="isMemoInlineComposing = true"
+            @compositionend="handleNewMemoCompositionEnd()"
+            @input="handleNewMemoInput($event)"
             @keydown.enter.prevent="handleMemoInlineEnter()"
             @keydown.esc.stop="closeMemoInline()"
             @blur="handleMemoInlineBlur()"
@@ -574,7 +635,7 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
         </div>
 
         <div v-else class="ghost-entry">
-          - 备忘
+          · 备忘
         </div>
       </section>
     </div>
@@ -590,11 +651,11 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 }
 
 .day-view {
-  max-width: 860px;
+  max-width: 960px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 18px;
 }
 
 .day-subheader {
@@ -612,10 +673,10 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 
 .day-title {
   margin: 0;
-  font-size: 18px;
+  font-size: 20px;
   font-weight: 700;
-  letter-spacing: -0.01em;
-  color: var(--text-primary);
+  letter-spacing: -0.015em;
+  color: var(--text-ink);
 }
 
 .tag-today {
@@ -701,17 +762,38 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
   color: var(--text-tertiary);
 }
 
-.day-task-list,
+.day-task-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .day-memo-list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 
-.day-task-row,
+.day-task-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-task-card);
+  border-left: 3px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-task-card);
+  cursor: grab;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
 .day-memo-row {
   display: flex;
   align-items: center;
@@ -730,10 +812,30 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 .day-task-row.is-editing,
 .day-memo-row.is-editing {
   padding: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
   cursor: default;
 }
 
-.day-task-row:hover:not(.is-editing),
+.day-task-row:hover:not(.is-editing) {
+  background: #fcfcfd;
+  border-color: var(--accent-border);
+  border-left-color: var(--accent);
+  box-shadow: var(--shadow-xs);
+}
+
+.day-task-row.is-done {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+  border-left-color: var(--success);
+  opacity: 0.88;
+}
+
+.day-task-row.is-done:hover:not(.is-editing) {
+  background: #e5f1eb;
+}
+
 .day-memo-row:hover:not(.is-editing) {
   background: var(--bg-hover);
 }
@@ -762,9 +864,9 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 
 .time-badge {
   font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 500;
-  padding: 2px 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 2.5px 9px;
   border-radius: var(--radius-xs);
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
@@ -773,7 +875,7 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 }
 
 .day-task-row.is-done .time-badge {
-  background: var(--bg-muted);
+  background: rgba(255, 255, 255, 0.68);
   border-color: transparent;
   color: var(--text-tertiary);
   text-decoration: line-through;
@@ -782,12 +884,15 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 .task-name {
   flex: 1;
   min-width: 0;
-  font-size: 13.5px;
-  color: var(--text-primary);
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--text-ink);
 }
 
 .day-task-row.is-done .task-name {
   color: var(--text-tertiary);
+  font-weight: 400;
   text-decoration: line-through;
 }
 
@@ -798,15 +903,16 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 .bullet {
   color: var(--accent);
   font-weight: 700;
-  font-size: 15px;
+  font-size: 18px;
   line-height: 1;
 }
 
 .memo-content {
   flex: 1;
   min-width: 0;
-  font-size: 13px;
-  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.58;
+  color: var(--text-memo);
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
@@ -817,14 +923,14 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 7px;
-  height: 20px;
+  padding: 1px 8px;
+  height: 22px;
   border-radius: var(--radius-xs);
   background: var(--warning-soft);
   border: 1px solid var(--warning-border);
   color: var(--warning);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
 }
 
@@ -841,7 +947,7 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
   border: none;
   background: transparent;
   outline: none;
-  font-size: 13px;
+  font-size: 13.5px;
   color: var(--text-primary);
 }
 

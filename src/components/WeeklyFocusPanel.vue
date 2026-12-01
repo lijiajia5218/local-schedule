@@ -285,10 +285,10 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
 .focus-strip {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
-  padding: 9px 16px;
+  gap: 14px;
+  padding: 11px 16px;
   border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-surface-subtle);
+  background: var(--bg-focus-strip);
   cursor: text;
 }
 
@@ -296,12 +296,16 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 25px;
-  padding-top: 0;
-  font-size: 11.5px;
-  line-height: 1.4;
+  min-height: 24px;
+  margin-top: 2px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: rgba(74, 100, 130, 0.075);
+  border: 1px solid rgba(74, 100, 130, 0.14);
+  font-size: 12px;
+  line-height: 1.35;
   font-weight: 600;
-  color: var(--text-secondary);
+  color: var(--accent);
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
@@ -316,7 +320,7 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .focus-list {
@@ -325,18 +329,19 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .focus-row {
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-height: 25px;
-  padding: 2.5px 6px;
-  border-radius: var(--radius-xs);
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   cursor: grab;
-  transition: background-color 0.12s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .focus-row:active {
@@ -345,16 +350,19 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
 
 .focus-row.is-editing {
   padding: 0;
+  border-color: transparent;
   cursor: default;
 }
 
 .focus-row:hover:not(.is-editing) {
-  background: var(--bg-hover);
+  background: rgba(255, 255, 255, 0.85);
+  border-color: var(--border-hairline);
+  box-shadow: 0 1px 2px rgba(28, 32, 38, 0.03);
 }
 
 .focus-row .check-box {
-  width: 14px;
-  height: 14px;
+  width: 15px;
+  height: 15px;
 }
 
 .focus-row .row-actions {
@@ -374,15 +382,17 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 7px;
   flex: 1;
   min-width: 0;
 }
 
 .focus-name {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: -0.01em;
+  color: var(--text-ink);
 }
 
 .focus-row.is-done .focus-name {
@@ -393,14 +403,14 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
 .target-chip {
   display: inline-flex;
   align-items: center;
-  padding: 0 7px;
-  height: 18px;
+  padding: 0 8px;
+  height: 20px;
   border-radius: var(--radius-pill);
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   color: var(--accent);
-  font-size: 11px;
-  font-weight: 500;
+  font-size: 11.5px;
+  font-weight: 550;
 }
 
 .focus-row.is-done .target-chip {
@@ -411,16 +421,26 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
 }
 
 .status-note {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--warning);
   background: var(--warning-soft);
   border: 1px solid var(--warning-border);
-  padding: 0 7px;
-  height: 18px;
+  padding: 0 8px;
+  height: 20px;
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   border-radius: var(--radius-pill);
-  font-weight: 500;
+  font-weight: 550;
+}
+
+.status-note::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--warning);
+  flex-shrink: 0;
 }
 
 .focus-row.is-done .status-note {
@@ -430,12 +450,16 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   text-decoration: line-through;
 }
 
+.focus-row.is-done .status-note::before {
+  background: var(--text-tertiary);
+}
+
 .focus-ghost-line {
   display: flex;
   align-items: center;
-  min-height: 25px;
-  padding: 0 6px;
-  font-size: 11.5px;
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
   line-height: 1.4;
   color: var(--text-placeholder);
   opacity: 0;
@@ -444,9 +468,9 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
 }
 
 .focus-ghost-line:not(.is-empty) {
-  padding-left: 27px;
-  min-height: 22px;
-  font-size: 11px;
+  padding-left: 31px;
+  min-height: 24px;
+  font-size: 11.5px;
 }
 
 .focus-ghost-line.is-empty {
@@ -484,7 +508,7 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   border: none;
   background: transparent;
   padding: 2px 0;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-primary);
   outline: none;
 }

@@ -20,7 +20,27 @@ export type QuickLineResult =
 
 const PIPE_REGEX = /[|｜]/;
 const TODO_PREFIX_REGEX = /^\s*(?:【\s*([xX√✓]?)\s*】|\[\s*([xX√✓]?)\s*\])\s*/;
-const MEMO_PREFIX_REGEX = /^\s*[-－]\s*/;
+const MEMO_PREFIX_REGEX = /^\s*[-－·•]\s*/;
+const LEADING_HYPHEN_SPACE_REGEX = /^(\s*)[-－]([ \u3000])/;
+
+export interface NormalizeMemoBulletResult {
+  value: string;
+  changed: boolean;
+}
+
+/**
+ * Converts a leading `- ` / `－ ` into `· ` while preserving trailing content.
+ * Leaves `-` without a following space and mid-line `- ` untouched.
+ */
+export function normalizeMemoBulletInput(raw: string): NormalizeMemoBulletResult {
+  const match = raw.match(LEADING_HYPHEN_SPACE_REGEX);
+  if (!match) {
+    return { value: raw, changed: false };
+  }
+  const space = match[2] === '\u3000' ? ' ' : match[2];
+  const value = `${match[1]}·${space}${raw.slice(match[0].length)}`;
+  return { value, changed: value !== raw };
+}
 
 export interface ParsedTodoPrefix {
   hasPrefix: boolean;
@@ -180,7 +200,7 @@ export function parseShorthandTask(raw: string): ParseShorthandResult {
 const LOOKS_LIKE_TIME_TOKEN_REGEX = /^\d{1,2}(?:[:：.。]\d*)?$/;
 
 /**
- * Parses a memo line (`- 开会@9:00`, `- 开会 @14.30`, or `开会@9` after `- ` prefix removal).
+ * Parses a memo line (`· 开会@9:00`, `- 开会 @14.30`, or `开会@9` after bullet prefix removal).
  * Extracts an optional `@<time>` reminder while preserving `@邮箱` or `@人名` as plain memo text.
  */
 export function parseMemoLine(raw: string): ParseMemoResult {
@@ -188,7 +208,7 @@ export function parseMemoLine(raw: string): ParseMemoResult {
   if (!withoutPrefix) {
     return {
       ok: false,
-      error: '备忘内容不能为空，格式：- 备忘内容',
+      error: '备忘内容不能为空，格式：· 备忘内容（或 - 备忘内容）',
       raw,
     };
   }
@@ -308,7 +328,7 @@ export function classifyQuickLine(raw: string): QuickLineResult {
 
   return {
     kind: 'invalid',
-    error: '不支持纯文本，请用「【】9-10｜任务」记待办，或「- 内容」记备忘',
+    error: '不支持纯文本，请用「【】9-10｜任务」记待办，或「· 内容」记备忘',
     raw,
   };
 }
@@ -384,10 +404,10 @@ export function formatWeeklyFocusLine(
   return `${prefix}${focus.title}${target}${note}`;
 }
 
-const BARE_PREFIX_REGEX = /^(?:【\s*[xX√✓]?\s*】|\[\s*[xX√✓]?\s*\]|[-－])$/;
+const BARE_PREFIX_REGEX = /^(?:【\s*[xX√✓]?\s*】|\[\s*[xX√✓]?\s*\]|[-－·•])$/;
 
 /**
- * Returns true when input is empty or contains only an auto-prefilled marker (`【】`, `- `, etc.)
+ * Returns true when input is empty or contains only an auto-prefilled marker (`【】`, `· `, `- `, etc.)
  * with no content after it.
  */
 export function isBlankOrBarePrefix(raw: string): boolean {
@@ -405,7 +425,7 @@ export function formatDailyTaskLine(
 export function formatDailyMemoLine(
   memo: Pick<DailyMemo, 'content'> & { reminderTime?: string | null }
 ): string {
-  return memo.reminderTime ? `- ${memo.content} @${memo.reminderTime}` : `- ${memo.content}`;
+  return memo.reminderTime ? `· ${memo.content} @${memo.reminderTime}` : `· ${memo.content}`;
 }
 
 export function formatCompactRange(startTime: string, endTime: string): string {

@@ -192,7 +192,7 @@ function handleExportClick(): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 16px;
+  padding: 9px 16px;
   background: var(--bg-surface-subtle);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -208,14 +208,14 @@ function handleExportClick(): void {
 }
 
 .week-range {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.012em;
   color: var(--text-primary);
 }
 
 .current-week-badge {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   padding: 1.5px 8px;
   border-radius: var(--radius-pill);
@@ -237,7 +237,7 @@ function handleExportClick(): void {
 }
 
 .summary-text {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-tertiary);
 }
 
@@ -273,21 +273,21 @@ function handleExportClick(): void {
 
 .week-calendar-grid {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  grid-template-rows: auto minmax(84px, auto) minmax(50px, auto);
-  min-width: 820px;
+  grid-template-columns: repeat(7, minmax(175px, 1fr));
+  grid-template-rows: auto minmax(98px, auto) minmax(60px, auto);
+  min-width: 1225px;
 }
 
 .week-calendar-grid.is-weekend-collapsed {
-  grid-template-columns: repeat(5, minmax(0, 1fr)) 30px;
-  min-width: 600px;
+  grid-template-columns: repeat(5, minmax(210px, 1fr)) 32px;
+  min-width: 1082px;
 }
 
 .day-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 7px 10px;
+  padding: 8px 12px;
   background: var(--bg-surface);
   border-right: 1px solid var(--border-subtle);
   border-bottom: 1px solid var(--border-subtle);
@@ -326,7 +326,7 @@ function handleExportClick(): void {
 }
 
 .weekday-text {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--text-tertiary);
   white-space: nowrap;
@@ -338,7 +338,7 @@ function handleExportClick(): void {
 }
 
 .day-number {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
@@ -349,13 +349,13 @@ function handleExportClick(): void {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 22px;
-  height: 22px;
+  min-width: 24px;
+  height: 24px;
   padding: 0 5px;
   border-radius: var(--radius-pill);
   background: var(--accent);
   color: #ffffff;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(74, 100, 130, 0.28);
 }
@@ -402,7 +402,7 @@ function handleExportClick(): void {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  width: 30px;
+  width: 32px;
   padding: 8px 2px;
   border: none;
   background: var(--bg-weekend);

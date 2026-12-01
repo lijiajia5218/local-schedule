@@ -3,6 +3,7 @@ import { computed, nextTick, ref } from 'vue';
 import { Check, Trash2 } from 'lucide-vue-next';
 import { useDragReorder } from '@/composables/useDragReorder';
 import type { WeekDayMeta } from '@/core/dateUtils';
+import { applyMemoBulletToInput } from '@/core/memoInputHelper';
 import {
   classifyQuickLine,
   formatCompactRange,
@@ -28,6 +29,7 @@ const isQuickTyping = ref(false);
 const quickDraft = ref('');
 const quickError = ref('');
 const quickInputRef = ref<HTMLInputElement | null>(null);
+const isQuickComposing = ref(false);
 
 const editingTaskId = ref<string | null>(null);
 const editDraft = ref('');
@@ -67,6 +69,23 @@ function closeQuickInput(): void {
   isQuickTyping.value = false;
   quickDraft.value = '';
   quickError.value = '';
+  isQuickComposing.value = false;
+}
+
+function handleQuickInput(e: Event): void {
+  quickError.value = '';
+  const inputEvent = e as InputEvent;
+  if (isQuickComposing.value || inputEvent.isComposing) return;
+  applyMemoBulletToInput(quickInputRef.value, quickDraft.value, (next) => {
+    quickDraft.value = next;
+  });
+}
+
+function handleQuickCompositionEnd(): void {
+  isQuickComposing.value = false;
+  applyMemoBulletToInput(quickInputRef.value, quickDraft.value, (next) => {
+    quickDraft.value = next;
+  });
 }
 
 async function commitQuickInput(keepOpen: boolean): Promise<void> {
@@ -288,8 +307,10 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
         type="text"
         class="doc-line-input"
         :class="{ 'has-error': Boolean(quickError) }"
-        placeholder="【】9-10｜任务"
-        @input="quickError = ''"
+        placeholder="【】9-10｜任务 或 · 备忘"
+        @compositionstart="isQuickComposing = true"
+        @compositionend="handleQuickCompositionEnd()"
+        @input="handleQuickInput($event)"
         @keydown.enter.prevent="handleQuickEnter()"
         @keydown.esc.stop="closeQuickInput()"
         @blur="handleQuickBlur()"
@@ -306,10 +327,10 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
 <style scoped>
 .tasks-cell {
   min-width: 0;
-  padding: 8px 8px 7px;
+  padding: 10px 10px 8px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
   background: var(--bg-surface);
   border-right: 1px solid var(--border-subtle);
   border-bottom: 1px dashed rgba(31, 36, 43, 0.09);
@@ -335,17 +356,21 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
 }
 
 .task-card {
   position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-  padding: 5px 6px;
-  border-radius: var(--radius-xs);
-  transition: background-color 0.12s ease;
+  gap: 7px;
+  padding: 6px 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-task-card);
+  border-left: 2.5px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-task-card);
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
   cursor: grab;
 }
 
@@ -355,21 +380,40 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
 
 .task-card.is-editing {
   padding: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
   cursor: default;
 }
 
 .task-card:hover:not(.is-editing) {
-  background: var(--bg-hover);
+  background: #fcfcfd;
+  border-color: var(--accent-border);
+  border-left-color: var(--accent);
+  box-shadow: var(--shadow-xs);
 }
 
 .tasks-cell.is-today .task-card:hover:not(.is-editing) {
-  background: var(--bg-today-hover);
+  background: #f8fbff;
+}
+
+.task-card.is-done {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+  border-left-color: var(--success);
+  opacity: 0.88;
+}
+
+.task-card.is-done:hover:not(.is-editing) {
+  background: #e5f1eb;
+  border-color: var(--success-border);
+  border-left-color: var(--success);
 }
 
 .task-check {
   margin-top: 2px;
-  width: 14px;
-  height: 14px;
+  width: 15px;
+  height: 15px;
 }
 
 .task-content {
@@ -380,32 +424,37 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
 .task-time {
   display: inline-block;
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 500;
+  font-size: 11px;
+  font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--accent);
-  background: rgba(74, 100, 130, 0.08);
-  padding: 1px 5px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(74, 100, 130, 0.14);
+  padding: 1.5px 6px;
   border-radius: 4px;
-  margin-bottom: 2px;
+  margin-bottom: 3px;
   line-height: 1.25;
 }
 
 .task-card.is-done .task-time {
-  background: var(--bg-muted);
+  background: rgba(255, 255, 255, 0.68);
+  border-color: transparent;
   color: var(--text-tertiary);
   text-decoration: line-through;
 }
 
 .task-title {
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.48;
+  letter-spacing: -0.005em;
+  color: var(--text-ink);
   word-break: break-word;
 }
 
 .task-card.is-done .task-title {
   color: var(--text-tertiary);
+  font-weight: 400;
   text-decoration: line-through;
 }
 
@@ -453,8 +502,8 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
   border: none;
   background: transparent;
   padding: 2px 0;
-  font-size: 12px;
-  line-height: 1.4;
+  font-size: 12.5px;
+  line-height: 1.45;
   color: var(--text-primary);
   outline: none;
 }
@@ -469,7 +518,7 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
 
 .doc-feedback {
   margin: 2px 0 0;
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1.3;
   color: var(--text-tertiary);
 }
@@ -481,7 +530,7 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
 .blank-affordance {
   margin-top: auto;
   padding: 4px 4px 0;
-  font-size: 10.5px;
+  font-size: 11.5px;
   color: var(--text-placeholder);
   opacity: 0;
   transition: opacity 0.14s ease;
