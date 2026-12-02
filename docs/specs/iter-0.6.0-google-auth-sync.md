@@ -1,9 +1,9 @@
 # iter-0.6.0 技术规格说明书：Google 账号登录与 Google 云盘自动同步
 
 > **迭代编号**：`iter-0.6.0`（目标发版：`v0.6.0`）
-> **迭代分支**：`iter-0.6.0`（基于 `main` / `v0.5.0` `29ac1af`）
+> **迭代分支**：`iter-0.6.0`（基于 `main` / `v0.5.1` `3cfab80`）
 > **适用平台**：macOS + Windows 桌面客户端（Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite）
-> **文档状态**：Pending（挂起：Google Cloud 两步验证暂不可用，待恢复访问并配置 OAuth 凭据后继续开发）
+> **文档状态**：In Progress（OAuth 凭据已就绪，按 M1–M5 推进开发中）
 
 ---
 
@@ -11,7 +11,7 @@
 
 ### 1.1 迭代背景与痛点
 
-截至 `v0.5.0`，**本地日程（LocalSchedule）** 已具备多周流式周视图、单日精读日视图、纯文档化编辑、拖拽排序、备忘 `@时间` 桌面提醒与系统托盘常驻能力。但当前全部数据仅存储在单机本地 `data.sqlite` 中，用户在多台电脑（如公司 Mac + 家中 Windows 台式机）之间切换使用时：
+截至 `v0.5.1`，**本地日程（LocalSchedule）** 已具备多周流式周视图、单日精读日视图、纯文档化编辑、拖拽排序、备忘 `@时间` 与自动圆点列表、桌面提醒及系统托盘常驻能力，并完成了宽屏布局与排版细节优化。但当前全部数据仅存储在单机本地 `data.sqlite` 中，用户在多台电脑（如公司 Mac + 家中 Windows 台式机）之间切换使用时：
 
 - 日程、周重点与备忘无法自动保持一致；
 - 仅能依赖手动导出/导入 JSON 备份迁移，操作繁琐且极易产生版本遗漏或互相覆盖；
@@ -21,7 +21,7 @@
 
 1. **支持 Google 账号安全登录**：桌面客户端通过符合 RFC 8252 的系统浏览器 OAuth 2.0 + PKCE（S256）+ Loopback 回调流程完成 Google 账号验证，并将凭证安全存入操作系统钥匙串/凭据管理器。
 2. **基于 Google Drive 实现跨端自动同步**：利用用户个人 Google Drive 的应用专属隐藏空间（`appDataFolder`）存储结构化日程同步快照，实现启动同步、变更防抖推送、后台定时拉取、窗口唤醒同步与手动一键同步。
-3. **保持 Local-First 纯本地优先体验**：不引入自建业务后端、不强制登录；未登录或离线状态下全部本地功能与读写体验与 `v0.5.0` 完全一致。
+3. **保持 Local-First 纯本地优先体验**：不引入自建业务后端、不强制登录；未登录或离线状态下全部本地功能与读写体验与 `v0.5.1` 完全一致。
 4. **可预期的冲突解决与零静默丢失**：基于记录级 LWW（Last-Write-Wins, UTC）+ 墓碑表（`sync_tombstone`）+ Drive 乐观并发控制实现跨端删除传播与确定性合并，并在高风险操作前自动保留本地安全快照。
 
 ### 1.3 非目标（Non-Goals）
@@ -90,16 +90,16 @@
 
 - **退出登录**：用户在弹出面板或设置中点击「退出登录」，确认后：
   - 尽力调用 Google Token 撤销接口（失败不阻断）；
-  - 清除系统钥匙串中的 Access/Refresh Token 与本地 `sync_account`、`sync_state` 游标；
+  - 清除系统钥匙串中的固定凭据条目（`google_oauth_credentials`）与本地 `sync_state` 中的当前账号绑定字段（`account_sub` / `account_email` / `account_name` / `account_avatar_url`）及远端同步游标（`remote_file_id` / `remote_md5` / `remote_modified_time` / `remote_version` / `remote_revision`），**保留 `last_synced_account_sub`** 直到下一次登录账号确认首次同步；
   - **保留当前本地 SQLite 中的全部日程数据**，客户端平滑回退至纯本地未登录状态。
-- **切换账号安全校验**：若用户登出后再次登录**另一个 Google 账号（`new_sub != previous_sub`）**，且本地存在日程数据，前端明确提示「检测到切换至新 Google 账号，是否将当前本地日程并入新账号或先清理本地数据」，防止不同账号数据意外混串。
+- **切换账号安全校验**：若用户登出后再次登录**另一个 Google 账号（`new_sub != last_synced_account_sub`）**，且本地存在日程数据，前端明确提示「检测到切换至新 Google 账号，是否将当前本地日程并入新账号或先清理本地数据」，防止不同账号数据意外混串。
 
 ### 2.2 界面入口与视觉规范（遵循 Nordic Warm Paper 风格）
 
 沿用 `src/styles/tokens.css` 语义色彩（雾霭灰蓝 `#4B637D`、鼠尾草绿 `#4F8A6E`、暖琥珀 `#C48A3A`、纸感表面 `#FAF9F6`）：
 
 1. **顶栏状态胶囊（`src/components/AppTopBar.vue`）**
-   - 放置在 `action-group` 内「导出」「设置」左侧，采用紧凑圆角胶囊设计，不影响周/日切换与导航宽度：
+   - 放置在 `action-group` 内「导出」「设置」左侧，采用紧凑圆角胶囊设计，适配 `v0.5.1` 的 `AppTopBar.vue` 布局与 `1440×860`（最小 `1024×660`）窗口宽度，不影响周/日切换与导航宽度：
      - **未登录**：浅描边胶囊「登录同步」（云朵/用户图标），点击直接弹出 `AccountSyncPopover.vue`（或一键发起登录）。
      - **登录中**：胶囊显示转圈状态「授权中…」及取消入口。
      - **已登录 · 已同步**：显示 Google 头像缩略圆标（加载失败降级为首字母圆标）+ 鼠尾草绿小圆点。
@@ -116,7 +116,7 @@
      - 开关：「开启自动同步」（默认开启）；
      - 同步间隔选择（1 分钟 / 5 分钟默认 / 15 分钟）；
      - 状态详情：云端文件状态、上次同步时间、本地待同步变更数、错误详情（如有）；
-     - 操作按钮：「立即同步」「查看本地同步前备份目录」。
+     - 操作按钮：「立即同步」「查看本地同步前备份目录」（调用专用白名单命令 `open_sync_backups_dir` 打开 `<data_dir>/backups/`）。
    - **运行模式横幅动态适配**：
      - 桌面端未登录：`桌面本地 SQLite 模式`
      - 桌面端已登录：`桌面本地 SQLite + Google 云盘同步`
@@ -221,17 +221,18 @@ sequenceDiagram
 
 1. **禁止明文落盘敏感凭证**：
    - `refresh_token` **绝不写入** `data.sqlite`、配置文件或 JSON 导出备份中。
-   - 使用 Rust `keyring` crate 存入系统原生凭据库：
-     - **macOS**：Keychain Services（`service = "com.localschedule.app"`，`account = "google_refresh_token_<sub_or_active>"`）
-     - **Windows**：Windows Credential Manager（通用凭据）
+   - 使用 Rust `keyring` crate 将同一账号凭据整合为单一 JSON 结构体 `{ "sub": "...", "refreshToken": "..." }`，存入系统原生凭据库的**固定单一条目**：
+     - **macOS**：Keychain Services（`service = "com.localschedule.app"`，`account = "google_oauth_credentials"`）
+     - **Windows**：Windows Credential Manager（通用凭据，`target = "com.localschedule.app" / "google_oauth_credentials"`）
+   - 使用固定单一条目可避免切换账号后遗留陈旧 `sub` 凭据，并把 macOS 钥匙串首次访问授权弹窗降至最低。
    - 若极少数精简版系统环境缺少钥匙串服务，不降级明文保存，明确报错提示系统凭据服务不可用。
 2. **Access Token 生命周期**：
    - `access_token` 与 `expires_at` 仅保存在 Rust 进程内存锁中。
    - 任何 Drive API 请求前检查剩余有效期；若不足 `300s`（5 分钟），或遇到 HTTP `401 Unauthorized`，通过单飞刷新锁使用 `refresh_token` 向 `/token` 换取新 `access_token`（若响应包含新的 `refresh_token` 则同步更新 Keychain）。
 3. **Refresh Token 失效处理**：
-   - 当刷新接口返回 HTTP `400` 且错误码为 `invalid_grant` 时，判定授权已被撤销或过期：删除 Keychain 中的失效 Token，保留本地 SQLite 数据，将同步状态置为 `auth_expired` 并通知前端。
+   - 当刷新接口返回 HTTP `400` 且错误码为 `invalid_grant` 时，判定授权已被撤销或过期：删除 Keychain 中的失效凭据条目，保留本地 SQLite 数据，将同步状态置为 `auth_expired` 并通知前端。
 4. **退出登录清理**：
-   - 调用 `logout_google()`：尽力向 `https://oauth2.googleapis.com/revoke?token=<refresh_token>` 发送撤销请求（网络失败时忽略但继续本地清理），随后删除 Keychain 条目、清空内存 Token 与 SQLite `sync_account`/`sync_state` 远端游标。
+   - 调用 `logout_google()`：尽力向 `https://oauth2.googleapis.com/revoke?token=<refresh_token>` 发送撤销请求（网络失败时忽略但继续本地清理），随后删除 Keychain 固定凭据条目、清空内存 Token，并重置 SQLite `sync_state` 的当前账号绑定字段（`account_sub` 等）、远端游标与状态（置为 `signed_out`），但**保留 `last_synced_account_sub`** 用于后续切换账号冲突检测。
 
 ### 3.6 OAuth Client 配置与密钥注入
 
@@ -343,10 +344,11 @@ Google Cloud Console 需创建类型为 **桌面应用（Desktop app）** 的 OA
    `GET https://www.googleapis.com/drive/v3/files/{fileId}?alt=media`
 4. **首次创建快照**：
    `POST https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime,md5Checksum,version,appProperties`
-5. **更新已有快照（乐观并发校验）**：
-   - 上传前先核对远端当前 `version` / `md5Checksum`（或请求头附带 `If-Match` / 上传前 Re-check 元数据）：
-     - 若检测到远端 `version` 或 `md5Checksum` 与本轮拉取合并时不一致，说明在合并与上传窗口期间另一台设备刚完成写入；
-     - 立即中止本次上传，重新下载最新远端快照 -> 重新执行 `merge_snapshots` -> 递增 `revision` 后重试上传，最多重试 `3` 次（退避 `1s / 2s / 4s`），彻底杜绝后写静默覆盖先写。
+5. **更新已有快照（上传前元数据复核与冲突重试）**：
+   - 说明：Google Drive REST API v3 的 `PATCH /upload/drive/v3/files/{fileId}` 并不提供标准的 `If-Match` / HTTP `412` 强 CAS 校验语义，因此不得将 `If-Match` 或 `412` 作为唯一并发检测手段，具体流程约定如下：
+     1. 拉取本轮基线元数据（`version`、`md5Checksum`）与快照正文，完成确定性合并；
+     2. 在发起 `PATCH` 上传前立即再次读取远端文件元数据（Re-check），核对 `version` 与 `md5Checksum` 是否仍与本轮拉取合并时的基线一致（将竞争窗口缩至最小）；
+     3. 若检测到远端 `version` 或 `md5Checksum` 已变化（或兼容处理服务端偶发返回的 HTTP `412`），说明在合并与上传窗口期间另一台设备刚完成写入：立即中止本次上传 -> 重新下载最新远端快照 -> 重新执行 `merge_snapshots` -> 递增 `revision` 后重试上传，最多重试 `3` 次（退避 `1s / 2s / 4s`），尽量避免后写静默覆盖先写。
 
 ### 4.4 本地同步安全备份
 
@@ -361,7 +363,7 @@ Google Cloud Console 需创建类型为 **桌面应用（Desktop app）** 的 OA
 
 ## 5. 数据库 Schema 迁移（v3 → v4）与数据模型变更
 
-当前 `src-tauri/src/data_store.rs` 中 `CURRENT_SCHEMA_VERSION = 3`。本迭代将其升级至 **`CURRENT_SCHEMA_VERSION = 4`**，在 `run_migrations()` 中编写 `if version < 4` 的幂等增量迁移逻辑，确保 `v0.5.0` 及更早版本升级后历史数据零丢失。
+当前 `src-tauri/src/data_store.rs` 中 `CURRENT_SCHEMA_VERSION = 3`。本迭代将其升级至 **`CURRENT_SCHEMA_VERSION = 4`**，在 `run_migrations()` 中编写 `if version < 4` 的幂等增量迁移逻辑，并同步补齐新建空白库（`existing_version.is_none()`）的 v4 建表与初始化逻辑，确保 `v0.5.1` 及更早版本升级后历史数据零丢失。
 
 ### 5.1 新增数据表设计
 
@@ -393,6 +395,7 @@ CREATE TABLE IF NOT EXISTS sync_state (
     id                      INTEGER PRIMARY KEY CHECK (id = 1),
     device_id               TEXT NOT NULL,
     account_sub             TEXT,
+    last_synced_account_sub TEXT, -- 退出登录时保留，用于检测切换至另一 Google 账号时的串扰风险
     account_email           TEXT,
     account_name            TEXT,
     account_avatar_url      TEXT,
@@ -412,8 +415,8 @@ CREATE TABLE IF NOT EXISTS sync_state (
 );
 ```
 
-- 迁移 `version < 4` 时自动插入 `id = 1` 默认行，生成持久化随机 UUID v4 作为 `device_id`。
-- 若本地已有任意业务记录（`weekly_focus` / `daily_task` / `daily_memo` 总数 > 0），初始 `local_change_seq = 1`、`last_synced_seq = 0`，确保首次登录后能感知到本地存在未同步内容。
+- 迁移 `version < 4` 及全新建库（`existing_version.is_none()`）时均自动插入 `id = 1` 默认行，生成持久化随机 UUID v4 作为 `device_id`。
+- 若迁移时本地已有任意业务记录（`weekly_focus` / `daily_task` / `daily_memo` 总数 > 0），初始 `local_change_seq = 1`、`last_synced_seq = 0`，确保首次登录后能感知到本地存在未同步内容。
 
 ### 5.2 同步数据 vs 本地专属数据边界矩阵
 
@@ -434,14 +437,20 @@ CREATE TABLE IF NOT EXISTS sync_state (
 
 经审查现行 `src-tauri/src/data_store.rs` 代码，以下实现必须在 `iter-0.6.0` 中同步调整：
 
-1. **所有业务写操作自动标记变更序号**：
+1. **修复 `run_migrations()` 现行 v3 版本号跃迁与新建库一致性**：
+   - 现行 `if version < 3` 分支结尾直接将 `schema_version` 更新为 `CURRENT_SCHEMA_VERSION` 且未更新局部变量 `version = 3`；升级 `CURRENT_SCHEMA_VERSION = 4` 时，**必须**先将 `if version < 3` 收尾修正为 `UPDATE schema_version SET version = 3` 并设置 `version = 3;`，再紧接执行 `if version < 4` 迁移，避免 v1/v2 老库直接跳过 v4 建表；
+   - 同时，全新建库分支（`existing_version.is_none()`）也必须同步创建 `sync_tombstone` 与 `sync_state` 并初始化 `id = 1` 默认行。
+2. **所有业务写操作自动标记变更序号**：
    - `upsert_focus`、`delete_focus`、`upsert_task`、`delete_task`、`upsert_memo`、`delete_memo`、`reorder_items`、`update_app_settings`（当 `reminder_lead_minutes` 变化时）及 `restore_all` 成功后，在同一 SQLite 事务内执行 `UPDATE sync_state SET local_change_seq = local_change_seq + 1 WHERE id = 1`。
-2. **修复 `upsert_task` 兄弟节点顺序重排未更新 `updated_at` 的隐患**：
+3. **`delete_*` 方法签名与事务原子化**：
+   - 现行 `delete_focus`、`delete_task`、`delete_memo` 接收 `&self`，无法使用 `self.conn.transaction()`。`iter-0.6.0` 需将其签名统一改为 `&mut self`（与 `reorder_items` / `restore_all` 一致），确保「物理删除业务记录 + 插入/更新 `sync_tombstone` + 递增 `local_change_seq`」在同一 SQLite 事务内原子提交。
+4. **修复 `upsert_task` 兄弟节点顺序重排未更新 `updated_at` 的隐患**：
    - 现行 `data_store.rs` 中，新建待办插入中间位置时会批量调整同日其他待办的 `sort_order`（`UPDATE daily_task SET sort_order = ?1 WHERE id = ?2`），但未更新这些兄弟记录的 `updated_at`。`iter-0.6.0` 中必须同时更新 `updated_at = now`，否则顺序变更无法通过 LWW 同步到另一台设备。（注：`reorder_items` 已在 `v0.5.0` 中更新了 `updated_at`，保持该行为即可。）
-3. **修复 `restore_all`（JSON 备份恢复）与同步引擎的协同**：
-   - 现行 `restore_all` 会清空 3 张业务表再插入备份内容。若已开启同步，清空旧记录时必须将「当前存在但不在新备份中的旧记录 ID」写入 `sync_tombstone`（`deleted_at = now`），并将所有恢复插入记录的 `updated_at`（若旧于当前时间则视用户需求或保持原值——若希望以恢复结果覆盖云端，需提供覆盖选项或更新 `updated_at` / 触发 `overwrite_remote`）。规范约定：手动从 JSON 备份恢复数据时，若当前已登录同步，提示用户「JSON 恢复将覆盖本地数据，下次同步将以恢复结果更新云端」，并将被替换掉的旧记录写入墓碑、为恢复记录刷新 `updated_at` 或标记强制上传策略。
-4. **`BackupPayload` 兼容扩展**：
-   - 本地导出 JSON 备份仍保持兼容 `v0.5.0` 的 `BackupPayload` 结构（`weeklyFocus`, `dailyTask`, `dailyMemo`），`restore_all` 对无 `tombstones` 字段的旧版备份文件保持 100% 兼容。
+5. **收口 `restore_all`（JSON 备份恢复）与云端同步的协同规则**：
+   - 在单一 SQLite 事务内执行：清空 3 张业务表前，先将「当前存在但不在新备份中的旧记录 ID」写入 `sync_tombstone`（`deleted_at = now_utc`），并对新备份中恢复的记录清理同 ID 墓碑；
+   - 若当前已绑定同步账号（`account_sub` 非空），前端在恢复前弹出明确确认「JSON 恢复将覆盖本地数据，并在下次同步时以恢复结果更新 Google 云端」；用户确认后，`restore_all` 将全部恢复条目的 `updated_at` 统一刷新为 `now_utc` 并递增 `local_change_seq`，确保后续正常同步按最新时间戳覆盖云端而不被远端旧记录反向覆写。
+6. **`BackupPayload` 兼容扩展**：
+   - 本地导出 JSON 备份仍保持兼容 `v0.5.x` 的 `BackupPayload` 结构（`weeklyFocus`, `dailyTask`, `dailyMemo`），`restore_all` 对无 `tombstones` 字段的旧版备份文件保持 100% 兼容。
 
 ---
 
@@ -532,7 +541,7 @@ stateDiagram-v2
 | 后台定时轮询 | 默认间隔 `300s`（可选 `60s` / `300s` / `900s`） | 托盘后台常驻期间持续运行 |
 | 主窗口获焦唤醒 | 节流 `30s` | 窗口 `Focused(true)` 或从托盘 `show_main_window` 时，若距上次同步 `>= 30s` 则触发 |
 | 手动触发 | 无防抖（保留单飞锁） | 顶栏弹出面板、设置页、托盘菜单「立即同步」 |
-| 应用退出刷盘 | 最长等待 `3s` | 仅当 `local_change_seq > last_synced_seq` 时阻塞等待最多 3 秒刷盘 |
+| 应用退出刷盘 | 最长等待 `3s` | 仅当 `local_change_seq > last_synced_seq` 时阻塞等待最多 3 秒刷盘；`lib.rs` 需统一托盘 `"quit"` 与系统退出（`RunEvent::ExitRequested` / `Cmd+Q`）的优雅退出协调器 |
 
 ### 7.3 并发控制（Single-Flight）与退避策略
 
@@ -568,10 +577,13 @@ stateDiagram-v2
   - 纯函数合并引擎：`merge_snapshots(local, remote)`、时间戳 UTC 解析、LWW + Tombstone 仲裁、Tie-Breaker、变更统计（`applied_remote_count` / `need_push`）。
 - `sync_engine.rs`：
   - 后台调度线程、单飞锁、防抖队列、定时轮询、退出前刷盘协调、`pre-sync` 安全备份生成与滚动清理、向前端发射状态/数据变更事件。
+- `lib.rs` 现有生命周期改造：
+  - 现行托盘菜单 `"quit"` 直接调用 `app.exit(0)`。`iter-0.6.0` 需将托盘 `"quit"` 与窗口/系统退出（`RunEvent::ExitRequested` / `Cmd+Q`）统一接入优雅退出协调器：若 `local_change_seq > last_synced_seq`，先阻塞/异步等待 `sync_engine.flush_before_exit(Duration::from_secs(3))` 后再退出，防止未刷盘前进程被直接终止。
 
 #### 权限清单更新（`src-tauri/capabilities/default.json`）
 
 - 新增 `"opener:default"`，允许客户端安全拉起系统浏览器访问 Google 授权页。
+- 说明：`opener:default` 默认权限不授权前端直接打开任意本地文件夹路径，因此设置页「查看本地同步前备份目录」必须通过后端专用白名单命令 `open_sync_backups_dir` 在 Rust 侧校验并打开 `<data_dir>/backups/`。
 
 ### 8.2 新增 Tauri Commands 契约
 
@@ -580,14 +592,15 @@ stateDiagram-v2
 | Command 名称 | 入参 | 返回值 | 说明 |
 | --- | --- | --- | --- |
 | `get_sync_status` | 无 | `SyncStatusSnapshot` | 获取当前登录账号资料、同步状态、上次同步时间、待同步变更数、自动同步配置 |
-| `start_google_login` | 无 | `SyncStatusSnapshot` | 启动 OAuth PKCE 登录流程（阻塞至完成或取消/超时） |
+| `start_google_login` | 无 | `SyncStatusSnapshot` | **必须为 `async fn`**：启动 OAuth PKCE 登录流程（阻塞等待至完成或取消/超时）；等待浏览器回调（最长 180s）与交换 Token/拉取 UserInfo 期间**严禁持有 `Mutex<DataStore>` 锁**，仅在最后写入账号资料时短暂加锁 |
 | `cancel_google_login` | 无 | `()` | 取消正在进行中的浏览器登录等待 |
-| `logout_google` | 无 | `SyncStatusSnapshot` | 撤销并清理本地凭证与远端游标，保留本地业务数据 |
+| `logout_google` | 无 | `SyncStatusSnapshot` | 撤销并清理本地凭证与远端游标，保留本地业务数据与 `last_synced_account_sub` |
 | `check_remote_sync_probe` | 无 | `FirstSyncProbeResult` | 登录后探测本地与云端是否存在数据及冲突情况（用于决定是否弹窗确认） |
 | `execute_first_sync` | `strategy: 'merge' \| 'prefer_remote' \| 'prefer_local'` | `SyncResultSummary` | 按用户选择的首次策略生成本地备份并完成首次同步 |
 | `trigger_sync_now` | 无 | `SyncResultSummary` | 立即执行一次同步（受单飞锁保护） |
 | `update_sync_settings` | `auto_sync_enabled: bool, sync_interval_secs: i64` | `SyncStatusSnapshot` | 更新自动同步开关与后台轮询间隔 |
 | `notify_window_focused` | 无 | `()` | 前端/系统通知窗口获焦，由引擎按 30s 节流判断是否触发同步 |
+| `open_sync_backups_dir` | 无 | `()` | 创建（若不存在）并调用系统文件管理器打开 `<data_dir>/backups/` 同步前置备份目录 |
 
 ### 8.3 Tauri Events 事件契约
 
@@ -625,9 +638,9 @@ stateDiagram-v2
 | **国内网络与系统代理环境** | 部分用户处于受限网络环境或依赖本地 HTTP/SOCKS 系统代理访问 `googleapis.com` | `reqwest` 启用系统代理自动探测（macOS SystemConfiguration / Windows WinHTTP/ENV 代理变量）；严格设置连接超时（`10s`）与请求超时（`30s`），失败归类为 `offline` 且不干扰本地使用 |
 | **多端系统时钟偏差** | 若某台电脑系统时间明显快于或慢于标准时间，LWW 可能出现误判 | 所有时间戳以 UTC 存储；远端请求响应头包含 Google 标准 `Date` 头，可在日志或校验中感知显著时钟偏移（如 > 5 分钟时轻提示用户校准系统时间） |
 | **切换本地数据目录（`update_data_dir`）** | `SettingsModal` 支持将 `data.sqlite` 搬迁至新目录，若恰逢后台同步写入数据库可能引发锁竞争或文件占用 | `update_data_dir` 执行文件搬迁前必须先获取 `SyncEngine` 单飞锁并暂停后台同步；搬迁完成且重新打开数据库连接后再恢复同步调度 |
-| **切换 Google 账号数据串扰** | 用户登出账号 A 后直接登录账号 B，若直接执行合并会导致账号 A 的本地日程混入账号 B 云盘 | `sync_state` 记录 `last_account_sub`（或退出登录时保留轻量的 `last_synced_account_sub` 标记直至新账号确认）；当 `new_sub != prev_sub` 且本地存在数据时，强制在 `FirstSyncModal` 明确警示并让用户选择「合并」或「清空本地后拉取新账号」 |
-| **macOS 钥匙串首次读取/写入授权弹窗** | 签名变更或开发构建下 macOS 可能弹出 Keychain 访问授权提示 | Release 构建通过稳定的应用 Bundle ID（`com.localschedule.app`）及统一签名减少重复弹窗；将同一账号的凭证整合为单一 JSON 结构体存入 Keychain 的一条记录中，把系统提示次数降到最低 |
-| **大批量数据或 JSON 恢复后覆盖** | 用户在 A 端使用 JSON 恢复覆盖了 500 条历史数据，若旧记录时间戳比 B 端更老，普通 LWW 会被 B 端覆盖回来 | 恢复操作必须明确记录旧记录墓碑，并提供「覆盖远端」或在恢复时由用户确认刷新/提升远端快照版本 |
+| **切换 Google 账号数据串扰** | 用户登出账号 A 后直接登录账号 B，若直接执行合并会导致账号 A 的本地日程混入账号 B 云盘 | `sync_state.last_synced_account_sub` 在退出登录时保留，直到新账号确认首次同步后更新；当 `new_sub != last_synced_account_sub` 且本地存在数据时，强制在 `FirstSyncModal` 明确警示并让用户选择「合并」或「清空本地后拉取新账号」 |
+| **macOS 钥匙串首次读取/写入授权弹窗** | 签名变更或开发构建下 macOS 可能弹出 Keychain 访问授权提示 | Release 构建通过稳定的应用 Bundle ID（`com.localschedule.app`）及统一签名减少重复弹窗；将同一账号的凭证整合为单一 JSON 结构体存入 Keychain 的固定单一条目（`google_oauth_credentials`）中，把系统提示次数降到最低 |
+| **大批量数据或 JSON 恢复后覆盖** | 用户在 A 端使用 JSON 恢复覆盖了 500 条历史数据，若旧记录时间戳比 B 端更老，普通 LWW 会被 B 端覆盖回来 | 按 5.3 节第 5 点定死规则执行：前端确认后，`restore_all` 在同事务内为被替换旧记录写入墓碑、为全部恢复条目刷新 `updated_at = now_utc` 并递增 `local_change_seq`，确保下次同步直接以恢复结果更新云端 |
 
 ---
 
@@ -643,15 +656,16 @@ stateDiagram-v2
    - 验证 UTC 不同写法（`Z` vs `+00:00` vs 毫秒精度）正确解析；
    - 验证 `reminderLeadMinutes` 的合并与本地专属设置隔离。
 2. **`data_store.rs` v3 → v4 迁移与墓碑测试**：
-   - 构造真实 `v3` schema SQLite 测试库，执行迁移至 `v4`，验证历史 `weekly_focus`、`daily_task`、`daily_memo`、`settings`、`memo_reminder_fired` 完整保留且 `sync_state` 初始化正确；
-   - 验证 `delete_*` 自动写入 `sync_tombstone` 与递增 `local_change_seq`；
+   - 验证全新空白库初始化（`existing_version.is_none()`）直接生成 v4 全量表结构与 `sync_state` 默认行；
+   - 构造真实 `v1/v2` 与 `v3` schema SQLite 测试库，执行迁移至 `v4`，验证 `v3` 不会跳过 `v4` 迁移，历史 `weekly_focus`、`daily_task`、`daily_memo`、`settings`、`memo_reminder_fired` 完整保留且 `sync_state` 初始化正确；
+   - 验证 `delete_*` 在单事务内原子删除记录、写入 `sync_tombstone` 并递增 `local_change_seq`；
    - 验证 `upsert_task` 插入中间排序导致兄弟节点 `sort_order` 改变时，兄弟节点 `updated_at` 同步更新；
-   - 验证 `restore_all` 正确为被移除的旧记录生成墓碑；
+   - 验证 `restore_all` 正确为被移除的旧记录生成墓碑，并在已绑定账号时刷新恢复记录 `updated_at`；
    - 验证墓碑超过 90 天过期清理逻辑。
 3. **`google_auth.rs` & `google_drive.rs` Mock 测试**：
    - PKCE `S256` 编码符合 RFC 7636 标准测试向量；
    - Loopback 回调 `state` 校验成功/失败、超时取消、错误响应解析；
-   - Drive API 乐观并发冲突（模拟连续两次 412/版本变更后第三次重合并成功）。
+   - Drive API 并发冲突重试（模拟连续两次上传前元数据 `version`/`md5Checksum` 变更，以及服务端返回 HTTP `412` 时，第三次重合并成功）。
 
 #### 前端单元测试（`npm run typecheck` & `npm test`）
 
