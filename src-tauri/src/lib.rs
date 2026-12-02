@@ -2,6 +2,10 @@ mod commands;
 mod core_schedule;
 mod data_store;
 mod export_service;
+mod google_auth;
+mod google_drive;
+mod sync_engine;
+mod sync_merge;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,12 +13,13 @@ use std::time::Duration;
 
 use commands::NotificationDeliveryState;
 use data_store::DataStore;
+use sync_engine::SyncEngine;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_notification::{NotificationExt, PermissionState};
 
-fn show_main_window(app: &AppHandle) {
+pub(crate) fn show_main_window(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
 
@@ -33,14 +38,49 @@ fn hide_main_window(app: &AppHandle) {
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
-fn setup_tray(app: &AppHandle, shutdown: Arc<AtomicBool>) -> tauri::Result<()> {
+#[derive(Clone)]
+struct ExitCoordinator {
+    shutdown: Arc<AtomicBool>,
+    exit_in_progress: Arc<AtomicBool>,
+    exit_ready: Arc<AtomicBool>,
+    sync_engine: Arc<SyncEngine>,
+}
+
+impl ExitCoordinator {
+    fn request_graceful_exit(&self, app: &AppHandle) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if self.exit_ready.load(Ordering::SeqCst) {
+            app.exit(0);
+            return;
+        }
+        if self
+            .exit_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let app_clone = app.clone();
+            let engine = Arc::clone(&self.sync_engine);
+            let exit_ready = Arc::clone(&self.exit_ready);
+            tauri::async_runtime::spawn(async move {
+                engine
+                    .flush_before_exit(&app_clone, Duration::from_secs(3))
+                    .await;
+                exit_ready.store(true, Ordering::SeqCst);
+                app_clone.exit(0);
+            });
+        }
+    }
+}
+
+fn setup_tray(app: &AppHandle, exit_coord: ExitCoordinator) -> tauri::Result<()> {
     let show_item = MenuItemBuilder::with_id("show", "显示本地日程").build(app)?;
+    let sync_item = MenuItemBuilder::with_id("sync_now", "立即同步").build(app)?;
     let update_item = MenuItemBuilder::with_id("check_update", "检查更新").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "退出本地日程").build(app)?;
     let separator = PredefinedMenuItem::separator(app)?;
 
     let menu = MenuBuilder::new(app)
-        .items(&[&show_item, &separator, &update_item, &quit_item])
+        .items(&[&show_item, &sync_item, &separator, &update_item, &quit_item])
         .build()?;
 
     #[cfg(target_os = "macos")]
@@ -66,13 +106,15 @@ fn setup_tray(app: &AppHandle, shutdown: Arc<AtomicBool>) -> tauri::Result<()> {
     builder
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "show" => show_main_window(app),
+            "sync_now" => {
+                let _ = app.emit("tray-sync-now", ());
+            }
             "check_update" => {
                 show_main_window(app);
                 let _ = app.emit("tray-check-update", ());
             }
             "quit" => {
-                shutdown.store(true, Ordering::SeqCst);
-                app.exit(0);
+                exit_coord.request_graceful_exit(app);
             }
             _ => {}
         })
@@ -96,7 +138,7 @@ fn setup_tray(app: &AppHandle, shutdown: Arc<AtomicBool>) -> tauri::Result<()> {
 
 fn dispatch_due_reminders(app: &AppHandle) {
     let due_items = {
-        let store_state = app.state::<Mutex<DataStore>>();
+        let store_state = app.state::<Arc<Mutex<DataStore>>>();
         let Ok(store) = store_state.lock() else {
             return;
         };
@@ -135,7 +177,7 @@ fn dispatch_due_reminders(app: &AppHandle) {
         let _ = app.emit("memo-reminder", &item);
 
         // Always record fired_key even if OS notification failed/denied to prevent 15s retry spam
-        let store_state = app.state::<Mutex<DataStore>>();
+        let store_state = app.state::<Arc<Mutex<DataStore>>>();
         if let Ok(store) = store_state.lock() {
             let _ = store.mark_memo_reminder_fired(&item.memo_id, &item.fired_key);
         };
@@ -160,11 +202,25 @@ fn spawn_reminder_scheduler(app: AppHandle, shutdown: Arc<AtomicBool>) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let store = DataStore::initialize().expect("初始化本地 SQLite 数据库失败");
+    let store = Arc::new(Mutex::new(
+        DataStore::initialize().expect("初始化本地 SQLite 数据库失败"),
+    ));
     let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_tray = shutdown.clone();
-    let shutdown_setup = shutdown.clone();
-    let shutdown_run = shutdown.clone();
+    let sync_engine = Arc::new(
+        SyncEngine::new(Arc::clone(&store), Arc::clone(&shutdown))
+            .expect("初始化 Google 同步引擎失败"),
+    );
+
+    let exit_coord = ExitCoordinator {
+        shutdown: Arc::clone(&shutdown),
+        exit_in_progress: Arc::new(AtomicBool::new(false)),
+        exit_ready: Arc::new(AtomicBool::new(false)),
+        sync_engine: Arc::clone(&sync_engine),
+    };
+    let exit_coord_tray = exit_coord.clone();
+    let exit_coord_run = exit_coord.clone();
+    let shutdown_setup = Arc::clone(&shutdown);
+    let sync_engine_setup = Arc::clone(&sync_engine);
 
     let mut builder = tauri::Builder::default();
 
@@ -179,18 +235,21 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
-        .manage(Mutex::new(store))
+        .plugin(tauri_plugin_opener::init())
+        .manage(store)
+        .manage(sync_engine)
         .manage(NotificationDeliveryState::default())
         .setup(move |app| {
-            setup_tray(app.handle(), shutdown_tray.clone())?;
+            setup_tray(app.handle(), exit_coord_tray.clone())?;
             spawn_reminder_scheduler(app.handle().clone(), shutdown_setup.clone());
+            sync_engine_setup.spawn_background_loop(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     let close_to_tray = {
-                        let store_state = window.app_handle().state::<Mutex<DataStore>>();
+                        let store_state = window.app_handle().state::<Arc<Mutex<DataStore>>>();
                         store_state
                             .lock()
                             .ok()
@@ -223,6 +282,16 @@ pub fn run() {
             commands::export_week_markdown,
             commands::export_json_backup,
             commands::restore_json_backup,
+            commands::get_sync_status,
+            commands::start_google_login,
+            commands::cancel_google_login,
+            commands::logout_google,
+            commands::check_remote_sync_probe,
+            commands::execute_first_sync,
+            commands::trigger_sync_now,
+            commands::update_sync_settings,
+            commands::notify_window_focused,
+            commands::open_sync_backups_dir,
         ])
         .build(tauri::generate_context!())
         .expect("构建本地日程桌面应用失败");
@@ -233,12 +302,16 @@ pub fn run() {
             tauri::RunEvent::Reopen { .. } => {
                 show_main_window(app_handle);
             }
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                if !exit_coord_run.exit_ready.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                    exit_coord_run.request_graceful_exit(app_handle);
+                }
+            }
             tauri::RunEvent::Exit => {
-                shutdown_run.store(true, Ordering::SeqCst);
+                shutdown.store(true, Ordering::SeqCst);
             }
-            _ => {
-                let _ = app_handle;
-            }
+            _ => {}
         }
     });
 }

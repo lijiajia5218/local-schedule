@@ -1,9 +1,13 @@
 # 本地日程 · LocalSchedule
 
-轻量级本地日程管理桌面客户端（支持 **macOS + Windows**），基于 **Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite (`rusqlite`)** 构建。数据完全存储在本地，不依赖账号与网络。
+轻量级本地日程管理桌面客户端（支持 **macOS + Windows**），基于 **Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite (`rusqlite`)** 构建。坚持 Local-First 本地优先存储，同时支持可选的 Google 账号登录与个人 Google Drive 云盘自动同步。
 
-## 核心特性（v0.5.1）
+## 核心特性（v0.6.0）
 
+- **Google 账号登录与 Google 云盘自动同步（v0.6.0）**：
+  - **可选登录与零后端隐私**：遵循 RFC 8252 系统浏览器 OAuth 2.0 + PKCE（S256）+ Loopback 回调登录，凭据安全存入系统钥匙串 / Windows 凭据管理器（`keyring`）；仅申请最小权限 `drive.appdata`，数据保存在个人 Google Drive 隐藏空间 `appDataFolder`（`local-schedule-sync-v1.json`），不访问任何其他网盘文件。
+  - **全自动跨端对账与防误删**：基于数据库 Schema v4 + 删除墓碑（`sync_tombstone`）+ 确定性 UTC LWW 合并引擎，支持启动 3 秒静默同步、编辑停顿 4 秒防抖推送、后台定时轮询、窗口聚焦唤醒与退出 3 秒刷盘；本地变更写入前自动生成最多保留 5 份的 `pre-sync-*.json` 安全备份。
+  - **首次冲突策略与托盘协同**：双端均有数据时弹出首次同步策略弹窗（智能合并 / 覆盖本地 / 覆盖云端），托盘右键菜单支持一键「立即同步」；断网或未登录时纯本地能力完全不受影响。
 - **宽裕展示尺寸与三层设计感排版（v0.5.1）**：
   - 默认窗口扩展至 `1440×860`、周流容器扩展至 `1680px` 并强化 5 天/7 天网格保底列宽，减少日常折行。
   - **周重点 / 日待办 / 日备忘**建立鲜明视觉层次：周重点采用暖象牙置顶条与带状态点胶囊，日待办采用微浮雕细边卡片与左侧语义色条（完成态转为鼠尾草绿柔底），日备忘统一以灰蓝中点 `·` 呈现轻量纸面手记质感。
@@ -73,6 +77,8 @@ npm run build
 
 ### 3. macOS 桌面应用运行与本地升级（需 Rust 工具链）
 
+如需在本地开发调试 Google 登录与云盘同步，可在项目根目录创建 gitignored 的 `.env.local` 或 `src-tauri/.oauth.local.json` 配置桌面端 OAuth 凭据（`GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET`）。
+
 ```bash
 npm run tauri dev
 npm run tauri build
@@ -82,4 +88,4 @@ npm run upgrade:mac   # 编译并原地覆盖 /Applications/本地日程.app
 ### 4. Windows x64 构建与自动发布
 
 - 本地调试构建：需安装 Rust MSVC 工具链、Visual Studio C++ Build Tools 与 WebView2，执行 `npm run build:windows` 生成简体中文 `currentUser` 模式 NSIS 安装包。
-- 自动发版：推送 `v*` 标签（如 `git tag v0.5.0 && git push origin v0.5.0`）触发 `.github/workflows/release.yml` 并行打包 macOS 与 Windows 产物及签名清单 `latest.json`。
+- 自动发版：在 GitHub 仓库 Secrets 中配置 `GOOGLE_OAUTH_CLIENT_ID`、`GOOGLE_OAUTH_CLIENT_SECRET` 与 `TAURI_SIGNING_PRIVATE_KEY` 后，推送 `v*` 标签（如 `git tag v0.6.0 && git push origin v0.6.0`）触发 `.github/workflows/release.yml` 并行打包 macOS 与 Windows 产物及签名清单 `latest.json`。

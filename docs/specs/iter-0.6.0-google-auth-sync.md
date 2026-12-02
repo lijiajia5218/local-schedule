@@ -3,7 +3,7 @@
 > **迭代编号**：`iter-0.6.0`（目标发版：`v0.6.0`）
 > **迭代分支**：`iter-0.6.0`（基于 `main` / `v0.5.1` `3cfab80`）
 > **适用平台**：macOS + Windows 桌面客户端（Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite）
-> **文档状态**：In Progress（OAuth 凭据已就绪，按 M1–M5 推进开发中）
+> **文档状态**：Implemented（M1–M5 代码与自动化测试已完成，待双端联调验收）
 
 ---
 

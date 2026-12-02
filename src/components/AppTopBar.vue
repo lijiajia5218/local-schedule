@@ -1,16 +1,22 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
+  AlertTriangle,
   ArrowUpCircle,
   ChevronLeft,
   ChevronRight,
+  Cloud,
+  CloudOff,
   Columns3,
   Download,
   HelpCircle,
+  RefreshCw,
   Settings,
 } from 'lucide-vue-next';
+import AccountSyncPopover from '@/components/AccountSyncPopover.vue';
 import { formatFullDayLabel, formatWeekRangeLabel, todayStr } from '@/core/dateUtils';
 import { useScheduleStore } from '@/stores/scheduleStore';
+import { useSyncStore } from '@/stores/syncStore';
 import { useUpdaterStore } from '@/stores/updaterStore';
 
 const emit = defineEmits<{
@@ -19,9 +25,36 @@ const emit = defineEmits<{
 }>();
 
 const store = useScheduleStore();
+const sync = useSyncStore();
 const updater = useUpdaterStore();
 const showSyntaxGuide = ref(false);
+const showSyncPopover = ref(false);
 const syntaxWrapRef = ref<HTMLElement | null>(null);
+const syncWrapRef = ref<HTMLElement | null>(null);
+const avatarImgFailed = ref(false);
+
+watch(
+  () => sync.status.account?.avatarUrl,
+  () => {
+    avatarImgFailed.value = false;
+  }
+);
+
+const accountInitial = computed(() => {
+  const name = sync.status.account?.name || sync.status.account?.email || 'G';
+  return name.trim().charAt(0).toUpperCase() || 'G';
+});
+
+const syncPillTitle = computed(() => {
+  if (!sync.isSupported) return 'Google 云盘自动同步（仅桌面端可用）';
+  if (sync.isAuthenticating) return '正在等待 Google 浏览器授权…';
+  if (!sync.isSignedIn) return '登录 Google 账号并自动同步日程';
+  if (sync.isAuthExpired) return 'Google 登录已过期，点击重新授权';
+  if (sync.isOffline) return '网络离线，待恢复后自动同步';
+  if (sync.isSyncing) return '正在同步 Google 云盘…';
+  if (sync.hasPendingChanges) return `有 ${sync.status.pendingChanges} 项待同步变更`;
+  return `已同步 (${sync.status.account?.email ?? ''})`;
+});
 
 const isMac =
   typeof navigator !== 'undefined' &&
@@ -54,10 +87,12 @@ const isAtToday = computed(() => {
 });
 
 function handleOutsideClick(e: MouseEvent): void {
-  if (!showSyntaxGuide.value) return;
   const target = e.target as Node | null;
-  if (syntaxWrapRef.value && target && !syntaxWrapRef.value.contains(target)) {
+  if (showSyntaxGuide.value && syntaxWrapRef.value && target && !syntaxWrapRef.value.contains(target)) {
     showSyntaxGuide.value = false;
+  }
+  if (showSyncPopover.value && syncWrapRef.value && target && !syncWrapRef.value.contains(target)) {
+    showSyncPopover.value = false;
   }
 }
 
@@ -196,6 +231,64 @@ onUnmounted(() => {
           <ArrowUpCircle :size="13" :stroke-width="2" />
           <span>v{{ updater.availableVersion }}</span>
         </button>
+
+        <div ref="syncWrapRef" class="sync-wrap">
+          <button
+            type="button"
+            class="sync-pill"
+            :class="[
+              `state-${sync.status.state}`,
+              { 'is-open': showSyncPopover, 'is-unsupported': !sync.isSupported },
+            ]"
+            :title="syncPillTitle"
+            @click.stop="
+              showSyncPopover = !showSyncPopover;
+              showSyntaxGuide = false;
+            "
+          >
+            <template v-if="sync.isAuthenticating">
+              <RefreshCw :size="13" class="spinning" />
+              <span>授权中…</span>
+            </template>
+            <template v-else-if="!sync.isSignedIn">
+              <CloudOff v-if="!sync.isSupported" :size="13.5" :stroke-width="1.8" />
+              <Cloud v-else :size="13.5" :stroke-width="1.8" />
+              <span>{{ sync.isSupported ? '登录同步' : '本地模式' }}</span>
+            </template>
+            <template v-else>
+              <img
+                v-if="sync.status.account?.avatarUrl && !avatarImgFailed"
+                :src="sync.status.account.avatarUrl"
+                alt="Google 头像"
+                class="sync-avatar"
+                @error="avatarImgFailed = true"
+              />
+              <span v-else class="sync-avatar-fallback">{{ accountInitial }}</span>
+
+              <RefreshCw v-if="sync.isSyncing" :size="12.5" class="spinning" />
+              <AlertTriangle v-else-if="sync.isAuthExpired || sync.status.state === 'error'" :size="12.5" />
+              <CloudOff v-else-if="sync.isOffline" :size="12.5" />
+              <span
+                v-else
+                class="sync-dot"
+                :class="{ 'is-pending': sync.hasPendingChanges }"
+                aria-hidden="true"
+              />
+
+              <span v-if="sync.isSyncing">同步中</span>
+              <span v-else-if="sync.isAuthExpired">重连</span>
+              <span v-else-if="sync.status.state === 'error'">异常</span>
+              <span v-else-if="sync.isOffline">离线</span>
+              <span v-else-if="sync.hasPendingChanges">待同步</span>
+            </template>
+          </button>
+
+          <AccountSyncPopover
+            v-if="showSyncPopover"
+            @close="showSyncPopover = false"
+            @open-settings="emit('openSettings')"
+          />
+        </div>
 
         <div ref="syntaxWrapRef" class="syntax-wrap">
           <button
@@ -430,8 +523,99 @@ onUnmounted(() => {
   background: var(--warning);
 }
 
+.sync-wrap,
 .syntax-wrap {
   position: relative;
+}
+
+.sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.sync-pill:hover,
+.sync-pill.is-open {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.sync-pill.state-authenticating,
+.sync-pill.state-syncing {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.sync-pill.state-auth_expired,
+.sync-pill.state-offline {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+
+.sync-pill.state-error {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.sync-avatar,
+.sync-avatar-fallback {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.sync-avatar {
+  object-fit: cover;
+}
+
+.sync-avatar-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+  flex-shrink: 0;
+}
+
+.sync-dot.is-pending {
+  background: var(--warning);
+}
+
+.spinning {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .help-btn {

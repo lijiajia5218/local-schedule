@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,10 +8,12 @@ use uuid::Uuid;
 
 use crate::core_schedule::{
     build_fired_key, is_reminder_due_at, parse_time_part, week_end_of, week_start_of, AppSettings,
-    BackupPayload, DailyMemo, DailyTask, DayBundle, DueMemoReminder, WeekBundle, WeeklyFocus,
+    BackupPayload, DailyMemo, DailyTask, DayBundle, DueMemoReminder, GoogleAccountProfile,
+    SyncEntityCounts, SyncSnapshotV1, SyncStateRecord, SyncTombstone, SyncedSettings, WeekBundle,
+    WeeklyFocus,
 };
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 const DEFAULT_REMINDER_LEAD_MINUTES: i64 = 10;
 
 pub struct DataStore {
@@ -59,6 +62,10 @@ impl DataStore {
 
     pub fn exports_dir(&self) -> PathBuf {
         self.data_dir.join("exports")
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.data_dir.join("backups")
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -138,9 +145,50 @@ impl DataStore {
                         key TEXT PRIMARY KEY,
                         value TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS sync_tombstone (
+                        entity_type TEXT NOT NULL,
+                        entity_id   TEXT NOT NULL,
+                        deleted_at  TEXT NOT NULL,
+                        PRIMARY KEY (entity_type, entity_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_sync_tombstone_deleted_at
+                        ON sync_tombstone(deleted_at);
+
+                    CREATE TABLE IF NOT EXISTS sync_state (
+                        id                       INTEGER PRIMARY KEY CHECK (id = 1),
+                        device_id                TEXT NOT NULL,
+                        account_sub              TEXT,
+                        last_synced_account_sub  TEXT,
+                        account_email            TEXT,
+                        account_name             TEXT,
+                        account_avatar_url       TEXT,
+                        auto_sync_enabled        INTEGER NOT NULL DEFAULT 1,
+                        sync_interval_secs       INTEGER NOT NULL DEFAULT 300,
+                        remote_file_id           TEXT,
+                        remote_md5               TEXT,
+                        remote_modified_time     TEXT,
+                        remote_version           TEXT,
+                        remote_revision          INTEGER NOT NULL DEFAULT 0,
+                        local_change_seq         INTEGER NOT NULL DEFAULT 0,
+                        last_synced_seq          INTEGER NOT NULL DEFAULT 0,
+                        last_sync_at             TEXT,
+                        last_sync_status         TEXT NOT NULL DEFAULT 'signed_out',
+                        last_sync_error          TEXT,
+                        reminder_lead_updated_at TEXT
+                    );
                     ",
                 )
                 .map_err(|e| format!("执行数据库建表迁移失败: {}", e))?;
+
+            let device_id = Uuid::new_v4().to_string();
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO sync_state (id, device_id, local_change_seq, last_synced_seq, last_sync_status)
+                     VALUES (1, ?1, 0, 0, 'signed_out')",
+                    params![device_id],
+                )
+                .map_err(|e| format!("初始化 sync_state 默认行失败: {}", e))?;
 
             self.conn
                 .execute(
@@ -225,11 +273,79 @@ impl DataStore {
                     .map_err(|e| format!("创建 memo_reminder_fired 表失败: {}", e))?;
 
                 self.conn
+                    .execute("UPDATE schema_version SET version = 3", [])
+                    .map_err(|e| format!("更新 v3 schema_version 失败: {}", e))?;
+                version = 3;
+            }
+
+            if version < 4 {
+                self.conn
+                    .execute_batch(
+                        "
+                        CREATE TABLE IF NOT EXISTS sync_tombstone (
+                            entity_type TEXT NOT NULL,
+                            entity_id   TEXT NOT NULL,
+                            deleted_at  TEXT NOT NULL,
+                            PRIMARY KEY (entity_type, entity_id)
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_sync_tombstone_deleted_at
+                            ON sync_tombstone(deleted_at);
+
+                        CREATE TABLE IF NOT EXISTS sync_state (
+                            id                       INTEGER PRIMARY KEY CHECK (id = 1),
+                            device_id                TEXT NOT NULL,
+                            account_sub              TEXT,
+                            last_synced_account_sub  TEXT,
+                            account_email            TEXT,
+                            account_name             TEXT,
+                            account_avatar_url       TEXT,
+                            auto_sync_enabled        INTEGER NOT NULL DEFAULT 1,
+                            sync_interval_secs       INTEGER NOT NULL DEFAULT 300,
+                            remote_file_id           TEXT,
+                            remote_md5               TEXT,
+                            remote_modified_time     TEXT,
+                            remote_version           TEXT,
+                            remote_revision          INTEGER NOT NULL DEFAULT 0,
+                            local_change_seq         INTEGER NOT NULL DEFAULT 0,
+                            last_synced_seq          INTEGER NOT NULL DEFAULT 0,
+                            last_sync_at             TEXT,
+                            last_sync_status         TEXT NOT NULL DEFAULT 'signed_out',
+                            last_sync_error          TEXT,
+                            reminder_lead_updated_at TEXT
+                        );
+                        ",
+                    )
+                    .map_err(|e| format!("执行 v4 同步表迁移失败: {}", e))?;
+
+                let f_cnt: i64 = self
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM weekly_focus", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let t_cnt: i64 = self
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM daily_task", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let m_cnt: i64 = self
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM daily_memo", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let initial_seq: i64 = if f_cnt + t_cnt + m_cnt > 0 { 1 } else { 0 };
+                let device_id = Uuid::new_v4().to_string();
+
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO sync_state (id, device_id, local_change_seq, last_synced_seq, last_sync_status)
+                         VALUES (1, ?1, ?2, 0, 'signed_out')",
+                        params![device_id, initial_seq],
+                    )
+                    .map_err(|e| format!("初始化 v4 sync_state 失败: {}", e))?;
+
+                self.conn
                     .execute(
                         "UPDATE schema_version SET version = ?1",
                         params![CURRENT_SCHEMA_VERSION],
                     )
-                    .map_err(|e| format!("更新 v3 schema_version 失败: {}", e))?;
+                    .map_err(|e| format!("更新 v4 schema_version 失败: {}", e))?;
             }
         }
 
@@ -260,6 +376,58 @@ impl DataStore {
                 |row| row.get(0),
             )
             .ok()
+    }
+
+    fn upsert_setting_tx(
+        tx: &rusqlite::Transaction<'_>,
+        key: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| format!("保存设置失败: {}", e))?;
+        Ok(())
+    }
+
+    fn bump_local_change_seq_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        tx.execute(
+            "UPDATE sync_state SET local_change_seq = local_change_seq + 1 WHERE id = 1",
+            [],
+        )
+        .map_err(|e| format!("更新本地变更序号失败: {}", e))?;
+        Ok(())
+    }
+
+    fn clear_tombstone_tx(
+        tx: &rusqlite::Transaction<'_>,
+        entity_type: &str,
+        entity_id: &str,
+    ) -> Result<(), String> {
+        tx.execute(
+            "DELETE FROM sync_tombstone WHERE entity_type = ?1 AND entity_id = ?2",
+            params![entity_type, entity_id],
+        )
+        .map_err(|e| format!("清理同步墓碑失败: {}", e))?;
+        Ok(())
+    }
+
+    fn record_tombstone_tx(
+        tx: &rusqlite::Transaction<'_>,
+        entity_type: &str,
+        entity_id: &str,
+        deleted_at: &str,
+    ) -> Result<(), String> {
+        tx.execute(
+            "INSERT INTO sync_tombstone (entity_type, entity_id, deleted_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(entity_type, entity_id) DO UPDATE SET deleted_at = excluded.deleted_at",
+            params![entity_type, entity_id, deleted_at],
+        )
+        .map_err(|e| format!("写入同步墓碑失败: {}", e))?;
+        Ok(())
     }
 
     fn upsert_setting(&self, key: &str, value: &str) -> Result<(), String> {
@@ -303,18 +471,39 @@ impl DataStore {
     }
 
     pub fn update_app_settings(
-        &self,
+        &mut self,
         reminder_lead_minutes: i64,
         close_to_tray: bool,
     ) -> Result<AppSettings, String> {
         if !(0..=1440).contains(&reminder_lead_minutes) {
             return Err("提前提醒时间需在 0 至 1440 分钟之间".to_string());
         }
-        self.upsert_setting("reminder_lead_minutes", &reminder_lead_minutes.to_string())?;
-        self.upsert_setting(
+        let prev_lead = self
+            .read_setting("reminder_lead_minutes")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(DEFAULT_REMINDER_LEAD_MINUTES);
+        let lead_changed = prev_lead != reminder_lead_minutes;
+        let now = Utc::now().to_rfc3339();
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启更新设置事务失败: {}", e))?;
+        Self::upsert_setting_tx(&tx, "reminder_lead_minutes", &reminder_lead_minutes.to_string())?;
+        Self::upsert_setting_tx(
+            &tx,
             "close_to_tray",
             if close_to_tray { "true" } else { "false" },
         )?;
+        if lead_changed {
+            tx.execute(
+                "UPDATE sync_state SET reminder_lead_updated_at = ?1 WHERE id = 1",
+                params![now],
+            )
+            .map_err(|e| format!("更新提醒设置同步时间戳失败: {}", e))?;
+            Self::bump_local_change_seq_tx(&tx)?;
+        }
+        tx.commit().map_err(|e| format!("提交更新设置事务失败: {}", e))?;
         self.get_settings()
     }
 
@@ -357,6 +546,25 @@ impl DataStore {
                     if src.is_file() {
                         if let Some(name) = src.file_name() {
                             let dst = target_exports.join(name);
+                            if !dst.exists() {
+                                let _ = fs::copy(&src, &dst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let old_backups = self.data_dir.join("backups");
+        if old_backups.exists() {
+            let target_backups = target_dir.join("backups");
+            let _ = fs::create_dir_all(&target_backups);
+            if let Ok(entries) = fs::read_dir(&old_backups) {
+                for entry in entries.flatten() {
+                    let src = entry.path();
+                    if src.is_file() {
+                        if let Some(name) = src.file_name() {
+                            let dst = target_backups.join(name);
                             if !dst.exists() {
                                 let _ = fs::copy(&src, &dst);
                             }
@@ -480,7 +688,7 @@ impl DataStore {
     }
 
     pub fn upsert_focus(
-        &self,
+        &mut self,
         id: Option<String>,
         week_start_input: String,
         title: String,
@@ -530,31 +738,39 @@ impl DataStore {
         let created_at = existing_created.unwrap_or_else(|| now.clone());
         let done_int: i64 = if is_done { 1 } else { 0 };
 
-        self.conn
-            .execute(
-                "INSERT INTO weekly_focus (id, week_start, title, target_text, status_note, is_done, sort_order, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(id) DO UPDATE SET
-                    week_start = excluded.week_start,
-                    title = excluded.title,
-                    target_text = excluded.target_text,
-                    status_note = excluded.status_note,
-                    is_done = excluded.is_done,
-                    sort_order = excluded.sort_order,
-                    updated_at = excluded.updated_at",
-                params![
-                    &item_id,
-                    &week_start,
-                    &trimmed_title,
-                    &target_clean,
-                    &note_clean,
-                    done_int,
-                    order_val,
-                    &created_at,
-                    &now
-                ],
-            )
-            .map_err(|e| format!("保存周重点待办失败: {}", e))?;
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启周重点保存事务失败: {}", e))?;
+
+        tx.execute(
+            "INSERT INTO weekly_focus (id, week_start, title, target_text, status_note, is_done, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                week_start = excluded.week_start,
+                title = excluded.title,
+                target_text = excluded.target_text,
+                status_note = excluded.status_note,
+                is_done = excluded.is_done,
+                sort_order = excluded.sort_order,
+                updated_at = excluded.updated_at",
+            params![
+                &item_id,
+                &week_start,
+                &trimmed_title,
+                &target_clean,
+                &note_clean,
+                done_int,
+                order_val,
+                &created_at,
+                &now
+            ],
+        )
+        .map_err(|e| format!("保存周重点待办失败: {}", e))?;
+
+        Self::clear_tombstone_tx(&tx, "focus", &item_id)?;
+        Self::bump_local_change_seq_tx(&tx)?;
+        tx.commit().map_err(|e| format!("提交周重点保存事务失败: {}", e))?;
 
         Ok(WeeklyFocus {
             id: item_id,
@@ -569,10 +785,17 @@ impl DataStore {
         })
     }
 
-    pub fn delete_focus(&self, id: &str) -> Result<(), String> {
-        self.conn
-            .execute("DELETE FROM weekly_focus WHERE id = ?1", params![id])
+    pub fn delete_focus(&mut self, id: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启删除周重点事务失败: {}", e))?;
+        tx.execute("DELETE FROM weekly_focus WHERE id = ?1", params![id])
             .map_err(|e| format!("删除周重点待办失败: {}", e))?;
+        Self::record_tombstone_tx(&tx, "focus", id, &now)?;
+        Self::bump_local_change_seq_tx(&tx)?;
+        tx.commit().map_err(|e| format!("提交删除周重点事务失败: {}", e))?;
         Ok(())
     }
 
@@ -615,22 +838,22 @@ impl DataStore {
         };
         let done_int: i64 = if is_done { 1 } else { 0 };
 
-        let order_val = if let Some(explicit) = sort_order {
-            explicit
+        let (order_val, sibling_updates): (i64, Vec<(String, i64)>) = if let Some(explicit) = sort_order {
+            (explicit, Vec::new())
         } else if let Some((_, existing_order)) = existing {
-            existing_order
+            (existing_order, Vec::new())
         } else {
-            let siblings: Vec<(String, String)> = {
+            let siblings: Vec<(String, String, i64)> = {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT id, start_time FROM daily_task
+                        "SELECT id, start_time, sort_order FROM daily_task
                          WHERE task_date = ?1
                          ORDER BY sort_order ASC, start_time ASC, end_time ASC, created_at ASC",
                     )
                     .map_err(|e| format!("查询当日待办顺序失败: {}", e))?;
                 let rows = stmt
-                    .query_map(params![&task_date], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .query_map(params![&task_date], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                     .map_err(|e| format!("读取当日待办顺序失败: {}", e))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| format!("解析当日待办顺序失败: {}", e))?;
@@ -639,57 +862,66 @@ impl DataStore {
 
             let insert_pos = siblings
                 .iter()
-                .position(|(_, st)| st.as_str() > start_time.as_str())
+                .position(|(_, st, _)| st.as_str() > start_time.as_str())
                 .unwrap_or(siblings.len());
 
+            let mut updates = Vec::new();
             if is_new && insert_pos < siblings.len() {
-                let tx = self
-                    .conn
-                    .transaction()
-                    .map_err(|e| format!("开启待办排序事务失败: {}", e))?;
-                for (i, (sib_id, _)) in siblings.iter().enumerate() {
+                for (i, (sib_id, _, cur_order)) in siblings.iter().enumerate() {
                     let target_order = if i >= insert_pos {
                         (i + 1) as i64
                     } else {
                         i as i64
                     };
-                    tx.execute(
-                        "UPDATE daily_task SET sort_order = ?1 WHERE id = ?2",
-                        params![target_order, sib_id],
-                    )
-                    .map_err(|e| format!("调整待办顺序失败: {}", e))?;
+                    if target_order != *cur_order {
+                        updates.push((sib_id.clone(), target_order));
+                    }
                 }
-                tx.commit()
-                    .map_err(|e| format!("提交待办排序事务失败: {}", e))?;
             }
-            insert_pos as i64
+            (insert_pos as i64, updates)
         };
 
-        self.conn
-            .execute(
-                "INSERT INTO daily_task (id, task_date, start_time, end_time, title, is_done, sort_order, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(id) DO UPDATE SET
-                    task_date = excluded.task_date,
-                    start_time = excluded.start_time,
-                    end_time = excluded.end_time,
-                    title = excluded.title,
-                    is_done = excluded.is_done,
-                    sort_order = excluded.sort_order,
-                    updated_at = excluded.updated_at",
-                params![
-                    &item_id,
-                    &task_date,
-                    &start_time,
-                    &end_time,
-                    &trimmed_title,
-                    done_int,
-                    order_val,
-                    &created_at,
-                    &now
-                ],
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启日任务保存事务失败: {}", e))?;
+
+        for (sib_id, target_order) in sibling_updates {
+            tx.execute(
+                "UPDATE daily_task SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
+                params![target_order, &now, sib_id],
             )
-            .map_err(|e| format!("保存日任务失败: {}", e))?;
+            .map_err(|e| format!("调整待办顺序失败: {}", e))?;
+        }
+
+        tx.execute(
+            "INSERT INTO daily_task (id, task_date, start_time, end_time, title, is_done, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                task_date = excluded.task_date,
+                start_time = excluded.start_time,
+                end_time = excluded.end_time,
+                title = excluded.title,
+                is_done = excluded.is_done,
+                sort_order = excluded.sort_order,
+                updated_at = excluded.updated_at",
+            params![
+                &item_id,
+                &task_date,
+                &start_time,
+                &end_time,
+                &trimmed_title,
+                done_int,
+                order_val,
+                &created_at,
+                &now
+            ],
+        )
+        .map_err(|e| format!("保存日任务失败: {}", e))?;
+
+        Self::clear_tombstone_tx(&tx, "task", &item_id)?;
+        Self::bump_local_change_seq_tx(&tx)?;
+        tx.commit().map_err(|e| format!("提交日任务保存事务失败: {}", e))?;
 
         Ok(DailyTask {
             id: item_id,
@@ -726,20 +958,28 @@ impl DataStore {
             tx.execute(&sql, params![idx as i64, &now, item_id])
                 .map_err(|e| format!("更新排序失败: {}", e))?;
         }
+        Self::bump_local_change_seq_tx(&tx)?;
         tx.commit()
             .map_err(|e| format!("提交拖拽排序事务失败: {}", e))?;
         Ok(())
     }
 
-    pub fn delete_task(&self, id: &str) -> Result<(), String> {
-        self.conn
-            .execute("DELETE FROM daily_task WHERE id = ?1", params![id])
+    pub fn delete_task(&mut self, id: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启删除日任务事务失败: {}", e))?;
+        tx.execute("DELETE FROM daily_task WHERE id = ?1", params![id])
             .map_err(|e| format!("删除日任务失败: {}", e))?;
+        Self::record_tombstone_tx(&tx, "task", id, &now)?;
+        Self::bump_local_change_seq_tx(&tx)?;
+        tx.commit().map_err(|e| format!("提交删除日任务事务失败: {}", e))?;
         Ok(())
     }
 
     pub fn upsert_memo(
-        &self,
+        &mut self,
         id: Option<String>,
         memo_date: String,
         content: String,
@@ -795,36 +1035,43 @@ impl DataStore {
             None => (now.clone(), false),
         };
 
-        self.conn
-            .execute(
-                "INSERT INTO daily_memo (id, memo_date, content, reminder_time, sort_order, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(id) DO UPDATE SET
-                    memo_date = excluded.memo_date,
-                    content = excluded.content,
-                    reminder_time = excluded.reminder_time,
-                    sort_order = excluded.sort_order,
-                    updated_at = excluded.updated_at",
-                params![
-                    &item_id,
-                    &memo_date,
-                    &trimmed_content,
-                    &normalized_reminder,
-                    order_val,
-                    &created_at,
-                    &now
-                ],
-            )
-            .map_err(|e| format!("保存日备忘失败: {}", e))?;
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启日备忘保存事务失败: {}", e))?;
+
+        tx.execute(
+            "INSERT INTO daily_memo (id, memo_date, content, reminder_time, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                memo_date = excluded.memo_date,
+                content = excluded.content,
+                reminder_time = excluded.reminder_time,
+                sort_order = excluded.sort_order,
+                updated_at = excluded.updated_at",
+            params![
+                &item_id,
+                &memo_date,
+                &trimmed_content,
+                &normalized_reminder,
+                order_val,
+                &created_at,
+                &now
+            ],
+        )
+        .map_err(|e| format!("保存日备忘失败: {}", e))?;
 
         if should_clear_fired {
-            self.conn
-                .execute(
-                    "DELETE FROM memo_reminder_fired WHERE memo_id = ?1",
-                    params![&item_id],
-                )
-                .map_err(|e| format!("重置备忘提醒去重记录失败: {}", e))?;
+            tx.execute(
+                "DELETE FROM memo_reminder_fired WHERE memo_id = ?1",
+                params![&item_id],
+            )
+            .map_err(|e| format!("重置备忘提醒去重记录失败: {}", e))?;
         }
+
+        Self::clear_tombstone_tx(&tx, "memo", &item_id)?;
+        Self::bump_local_change_seq_tx(&tx)?;
+        tx.commit().map_err(|e| format!("提交日备忘保存事务失败: {}", e))?;
 
         Ok(DailyMemo {
             id: item_id,
@@ -837,13 +1084,19 @@ impl DataStore {
         })
     }
 
-    pub fn delete_memo(&self, id: &str) -> Result<(), String> {
-        self.conn
-            .execute("DELETE FROM daily_memo WHERE id = ?1", params![id])
+    pub fn delete_memo(&mut self, id: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启删除日备忘事务失败: {}", e))?;
+        tx.execute("DELETE FROM daily_memo WHERE id = ?1", params![id])
             .map_err(|e| format!("删除日备忘失败: {}", e))?;
-        self.conn
-            .execute("DELETE FROM memo_reminder_fired WHERE memo_id = ?1", params![id])
+        tx.execute("DELETE FROM memo_reminder_fired WHERE memo_id = ?1", params![id])
             .map_err(|e| format!("清理备忘去重记录失败: {}", e))?;
+        Self::record_tombstone_tx(&tx, "memo", id, &now)?;
+        Self::bump_local_change_seq_tx(&tx)?;
+        tx.commit().map_err(|e| format!("提交删除日备忘事务失败: {}", e))?;
         Ok(())
     }
 
@@ -973,10 +1226,61 @@ impl DataStore {
     }
 
     pub fn restore_all(&mut self, payload: BackupPayload) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
         let tx = self
             .conn
             .transaction()
             .map_err(|e| format!("开启恢复事务失败: {}", e))?;
+
+        let is_synced_bound: bool = tx
+            .query_row("SELECT account_sub FROM sync_state WHERE id = 1", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+        let collect_ids = |table: &str| -> Result<Vec<String>, String> {
+            let mut stmt = tx
+                .prepare(&format!("SELECT id FROM {}", table))
+                .map_err(|e| format!("查询 {} 旧记录失败: {}", table, e))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("读取 {} 旧记录失败: {}", table, e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("解析 {} 旧记录失败: {}", table, e))?;
+            Ok(rows)
+        };
+
+        let old_focus_ids = collect_ids("weekly_focus")?;
+        let old_task_ids = collect_ids("daily_task")?;
+        let old_memo_ids = collect_ids("daily_memo")?;
+
+        let new_focus_ids: HashSet<&str> =
+            payload.weekly_focus.iter().map(|i| i.id.as_str()).collect();
+        let new_task_ids: HashSet<&str> =
+            payload.daily_task.iter().map(|i| i.id.as_str()).collect();
+        let new_memo_ids: HashSet<&str> =
+            payload.daily_memo.iter().map(|i| i.id.as_str()).collect();
+
+        for old_id in old_focus_ids {
+            if !new_focus_ids.contains(old_id.as_str()) {
+                Self::record_tombstone_tx(&tx, "focus", &old_id, &now)?;
+            }
+        }
+        for old_id in old_task_ids {
+            if !new_task_ids.contains(old_id.as_str()) {
+                Self::record_tombstone_tx(&tx, "task", &old_id, &now)?;
+            }
+        }
+        for old_id in old_memo_ids {
+            if !new_memo_ids.contains(old_id.as_str()) {
+                Self::record_tombstone_tx(&tx, "memo", &old_id, &now)?;
+            }
+        }
 
         tx.execute("DELETE FROM weekly_focus", [])
             .map_err(|e| format!("清空周重点失败: {}", e))?;
@@ -988,6 +1292,11 @@ impl DataStore {
             .map_err(|e| format!("清空提醒去重记录失败: {}", e))?;
 
         for item in payload.weekly_focus {
+            let updated_at = if is_synced_bound {
+                now.clone()
+            } else {
+                item.updated_at
+            };
             tx.execute(
                 "INSERT INTO weekly_focus (id, week_start, title, target_text, status_note, is_done, sort_order, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1000,13 +1309,19 @@ impl DataStore {
                     if item.is_done { 1 } else { 0 },
                     item.sort_order,
                     item.created_at,
-                    item.updated_at
+                    updated_at
                 ],
             )
             .map_err(|e| format!("恢复周重点失败: {}", e))?;
+            Self::clear_tombstone_tx(&tx, "focus", &item.id)?;
         }
 
         for item in payload.daily_task {
+            let updated_at = if is_synced_bound {
+                now.clone()
+            } else {
+                item.updated_at
+            };
             tx.execute(
                 "INSERT INTO daily_task (id, task_date, start_time, end_time, title, is_done, sort_order, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1019,13 +1334,19 @@ impl DataStore {
                     if item.is_done { 1 } else { 0 },
                     item.sort_order,
                     item.created_at,
-                    item.updated_at
+                    updated_at
                 ],
             )
             .map_err(|e| format!("恢复日任务失败: {}", e))?;
+            Self::clear_tombstone_tx(&tx, "task", &item.id)?;
         }
 
         for item in payload.daily_memo {
+            let updated_at = if is_synced_bound {
+                now.clone()
+            } else {
+                item.updated_at
+            };
             tx.execute(
                 "INSERT INTO daily_memo (id, memo_date, content, reminder_time, sort_order, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1036,13 +1357,343 @@ impl DataStore {
                     item.reminder_time,
                     item.sort_order,
                     item.created_at,
-                    item.updated_at
+                    updated_at
                 ],
             )
             .map_err(|e| format!("恢复日备忘失败: {}", e))?;
+            Self::clear_tombstone_tx(&tx, "memo", &item.id)?;
         }
 
+        Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交恢复事务失败: {}", e))?;
+        Ok(())
+    }
+
+    pub fn count_business_records(&self) -> Result<SyncEntityCounts, String> {
+        let weekly_focus: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM weekly_focus", [], |r| r.get(0))
+            .map_err(|e| format!("统计周重点数量失败: {}", e))?;
+        let daily_task: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM daily_task", [], |r| r.get(0))
+            .map_err(|e| format!("统计日任务数量失败: {}", e))?;
+        let daily_memo: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM daily_memo", [], |r| r.get(0))
+            .map_err(|e| format!("统计日备忘数量失败: {}", e))?;
+        Ok(SyncEntityCounts {
+            weekly_focus: weekly_focus.max(0) as usize,
+            daily_task: daily_task.max(0) as usize,
+            daily_memo: daily_memo.max(0) as usize,
+        })
+    }
+
+    pub fn get_sync_state(&self) -> Result<SyncStateRecord, String> {
+        self.conn
+            .query_row(
+                "SELECT device_id, account_sub, last_synced_account_sub, account_email, account_name, account_avatar_url,
+                        auto_sync_enabled, sync_interval_secs, remote_file_id, remote_md5, remote_modified_time,
+                        remote_version, remote_revision, local_change_seq, last_synced_seq, last_sync_at,
+                        last_sync_status, last_sync_error, reminder_lead_updated_at
+                 FROM sync_state WHERE id = 1",
+                [],
+                |row| {
+                    let auto_int: i64 = row.get(6)?;
+                    Ok(SyncStateRecord {
+                        device_id: row.get(0)?,
+                        account_sub: row.get(1)?,
+                        last_synced_account_sub: row.get(2)?,
+                        account_email: row.get(3)?,
+                        account_name: row.get(4)?,
+                        account_avatar_url: row.get(5)?,
+                        auto_sync_enabled: auto_int != 0,
+                        sync_interval_secs: row.get(7)?,
+                        remote_file_id: row.get(8)?,
+                        remote_md5: row.get(9)?,
+                        remote_modified_time: row.get(10)?,
+                        remote_version: row.get(11)?,
+                        remote_revision: row.get(12)?,
+                        local_change_seq: row.get(13)?,
+                        last_synced_seq: row.get(14)?,
+                        last_sync_at: row.get(15)?,
+                        last_sync_status: row.get(16)?,
+                        last_sync_error: row.get(17)?,
+                        reminder_lead_updated_at: row.get(18)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("读取同步状态失败: {}", e))
+    }
+
+    pub fn set_account_bound(&mut self, profile: &GoogleAccountProfile) -> Result<SyncStateRecord, String> {
+        self.conn
+            .execute(
+                "UPDATE sync_state SET
+                    account_sub = ?1,
+                    account_email = ?2,
+                    account_name = ?3,
+                    account_avatar_url = ?4,
+                    last_sync_status = 'idle',
+                    last_sync_error = NULL
+                 WHERE id = 1",
+                params![
+                    &profile.sub,
+                    &profile.email,
+                    &profile.name,
+                    &profile.avatar_url
+                ],
+            )
+            .map_err(|e| format!("绑定账号状态失败: {}", e))?;
+        self.get_sync_state()
+    }
+
+    pub fn clear_account_on_logout(&mut self) -> Result<SyncStateRecord, String> {
+        self.conn
+            .execute(
+                "UPDATE sync_state SET
+                    account_sub = NULL,
+                    account_email = NULL,
+                    account_name = NULL,
+                    account_avatar_url = NULL,
+                    remote_file_id = NULL,
+                    remote_md5 = NULL,
+                    remote_modified_time = NULL,
+                    remote_version = NULL,
+                    remote_revision = 0,
+                    last_sync_at = NULL,
+                    last_sync_status = 'signed_out',
+                    last_sync_error = NULL
+                 WHERE id = 1",
+                [],
+            )
+            .map_err(|e| format!("清理账号同步状态失败: {}", e))?;
+        self.get_sync_state()
+    }
+
+    pub fn update_sync_settings(
+        &mut self,
+        auto_sync_enabled: bool,
+        sync_interval_secs: i64,
+    ) -> Result<SyncStateRecord, String> {
+        if !(60..=3600).contains(&sync_interval_secs) {
+            return Err("自动同步间隔需在 60 至 3600 秒之间".to_string());
+        }
+        self.conn
+            .execute(
+                "UPDATE sync_state SET auto_sync_enabled = ?1, sync_interval_secs = ?2 WHERE id = 1",
+                params![if auto_sync_enabled { 1 } else { 0 }, sync_interval_secs],
+            )
+            .map_err(|e| format!("更新自动同步配置失败: {}", e))?;
+        self.get_sync_state()
+    }
+
+    pub fn set_sync_status(&self, status: &str, last_error: Option<&str>) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE sync_state SET last_sync_status = ?1, last_sync_error = ?2 WHERE id = 1",
+                params![status, last_error],
+            )
+            .map_err(|e| format!("更新同步状态失败: {}", e))?;
+        Ok(())
+    }
+
+    pub fn export_sync_snapshot(&self, device_name: &str) -> Result<(SyncSnapshotV1, i64), String> {
+        let backup = self.export_all()?;
+        let sync_state = self.get_sync_state()?;
+        let settings = self.get_settings()?;
+
+        let mut t_stmt = self
+            .conn
+            .prepare(
+                "SELECT entity_type, entity_id, deleted_at
+                 FROM sync_tombstone
+                 ORDER BY entity_type ASC, entity_id ASC",
+            )
+            .map_err(|e| format!("查询同步墓碑失败: {}", e))?;
+        let tombstones = t_stmt
+            .query_map([], |row| {
+                Ok(SyncTombstone {
+                    entity_type: row.get(0)?,
+                    entity_id: row.get(1)?,
+                    deleted_at: row.get(2)?,
+                })
+            })
+            .map_err(|e| format!("读取同步墓碑失败: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析同步墓碑失败: {}", e))?;
+
+        let snapshot = SyncSnapshotV1 {
+            format_version: 1,
+            schema_version: CURRENT_SCHEMA_VERSION,
+            revision: sync_state.remote_revision,
+            exported_at: Utc::now().to_rfc3339(),
+            device_id: sync_state.device_id,
+            device_name: device_name.to_string(),
+            weekly_focus: backup.weekly_focus,
+            daily_task: backup.daily_task,
+            daily_memo: backup.daily_memo,
+            tombstones,
+            synced_settings: Some(SyncedSettings {
+                reminder_lead_minutes: settings.reminder_lead_minutes,
+                reminder_lead_updated_at: sync_state.reminder_lead_updated_at,
+            }),
+        };
+
+        Ok((snapshot, sync_state.local_change_seq))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_synced_snapshot(
+        &mut self,
+        snapshot: &SyncSnapshotV1,
+        changed_memo_ids: &[String],
+        replace_business_data: bool,
+        remote_file_id: Option<&str>,
+        remote_md5: Option<&str>,
+        remote_modified_time: Option<&str>,
+        remote_version: Option<&str>,
+        remote_revision: i64,
+        synced_seq: i64,
+        synced_at: &str,
+        confirm_account_sub: Option<&str>,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启同步写库事务失败: {}", e))?;
+
+        if replace_business_data {
+            tx.execute("DELETE FROM weekly_focus", [])
+                .map_err(|e| format!("同步清理周重点失败: {}", e))?;
+            tx.execute("DELETE FROM daily_task", [])
+                .map_err(|e| format!("同步清理日任务失败: {}", e))?;
+            tx.execute("DELETE FROM daily_memo", [])
+                .map_err(|e| format!("同步清理日备忘失败: {}", e))?;
+            tx.execute("DELETE FROM sync_tombstone", [])
+                .map_err(|e| format!("同步清理墓碑表失败: {}", e))?;
+
+            for item in &snapshot.weekly_focus {
+                tx.execute(
+                    "INSERT INTO weekly_focus (id, week_start, title, target_text, status_note, is_done, sort_order, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        item.id,
+                        item.week_start,
+                        item.title,
+                        item.target_text,
+                        item.status_note,
+                        if item.is_done { 1 } else { 0 },
+                        item.sort_order,
+                        item.created_at,
+                        item.updated_at
+                    ],
+                )
+                .map_err(|e| format!("同步写入周重点失败: {}", e))?;
+            }
+
+            for item in &snapshot.daily_task {
+                tx.execute(
+                    "INSERT INTO daily_task (id, task_date, start_time, end_time, title, is_done, sort_order, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        item.id,
+                        item.task_date,
+                        item.start_time,
+                        item.end_time,
+                        item.title,
+                        if item.is_done { 1 } else { 0 },
+                        item.sort_order,
+                        item.created_at,
+                        item.updated_at
+                    ],
+                )
+                .map_err(|e| format!("同步写入日任务失败: {}", e))?;
+            }
+
+            for item in &snapshot.daily_memo {
+                tx.execute(
+                    "INSERT INTO daily_memo (id, memo_date, content, reminder_time, sort_order, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        item.id,
+                        item.memo_date,
+                        item.content,
+                        item.reminder_time,
+                        item.sort_order,
+                        item.created_at,
+                        item.updated_at
+                    ],
+                )
+                .map_err(|e| format!("同步写入日备忘失败: {}", e))?;
+            }
+
+            for tomb in &snapshot.tombstones {
+                tx.execute(
+                    "INSERT INTO sync_tombstone (entity_type, entity_id, deleted_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(entity_type, entity_id) DO UPDATE SET deleted_at = excluded.deleted_at",
+                    params![tomb.entity_type, tomb.entity_id, tomb.deleted_at],
+                )
+                .map_err(|e| format!("同步写入墓碑表失败: {}", e))?;
+            }
+
+            for memo_id in changed_memo_ids {
+                tx.execute(
+                    "DELETE FROM memo_reminder_fired WHERE memo_id = ?1",
+                    params![memo_id],
+                )
+                .map_err(|e| format!("清理同步备忘提醒去重失败: {}", e))?;
+            }
+
+            if let Some(cfg) = &snapshot.synced_settings {
+                let lead = cfg.reminder_lead_minutes.clamp(0, 1440);
+                Self::upsert_setting_tx(&tx, "reminder_lead_minutes", &lead.to_string())?;
+                tx.execute(
+                    "UPDATE sync_state SET reminder_lead_updated_at = ?1 WHERE id = 1",
+                    params![cfg.reminder_lead_updated_at],
+                )
+                .map_err(|e| format!("更新同步提醒时间戳失败: {}", e))?;
+            }
+        }
+
+        let current_local_seq: i64 = tx
+            .query_row("SELECT local_change_seq FROM sync_state WHERE id = 1", [], |r| r.get(0))
+            .unwrap_or(synced_seq);
+        let next_status = if current_local_seq > synced_seq {
+            "idle"
+        } else {
+            "synced"
+        };
+
+        tx.execute(
+            "UPDATE sync_state SET
+                remote_file_id = COALESCE(?1, remote_file_id),
+                remote_md5 = ?2,
+                remote_modified_time = ?3,
+                remote_version = ?4,
+                remote_revision = ?5,
+                last_synced_seq = ?6,
+                last_sync_at = ?7,
+                last_sync_status = ?8,
+                last_sync_error = NULL,
+                last_synced_account_sub = COALESCE(?9, last_synced_account_sub)
+             WHERE id = 1",
+            params![
+                remote_file_id,
+                remote_md5,
+                remote_modified_time,
+                remote_version,
+                remote_revision,
+                synced_seq,
+                synced_at,
+                next_status,
+                confirm_account_sub
+            ],
+        )
+        .map_err(|e| format!("更新同步游标失败: {}", e))?;
+
+        tx.commit().map_err(|e| format!("提交同步写库事务失败: {}", e))?;
         Ok(())
     }
 }
@@ -1281,7 +1932,7 @@ mod tests {
         }
 
         let store = DataStore::open_at_dir(dir.clone()).unwrap();
-        assert_eq!(store.get_settings().unwrap().schema_version, 3);
+        assert_eq!(store.get_settings().unwrap().schema_version, 4);
         let day = store.get_day("2026-11-25").unwrap();
         assert_eq!(day.tasks.len(), 2);
         assert_eq!(day.tasks[0].id, "early");
@@ -1295,8 +1946,11 @@ mod tests {
         // Re-opening migrated DB must be idempotent
         drop(store);
         let reopened = DataStore::open_at_dir(dir.clone()).unwrap();
-        assert_eq!(reopened.get_settings().unwrap().schema_version, 3);
+        assert_eq!(reopened.get_settings().unwrap().schema_version, 4);
         assert_eq!(reopened.get_day("2026-11-25").unwrap().memos[0].reminder_time, None);
+        let sync_state = reopened.get_sync_state().unwrap();
+        assert_eq!(sync_state.local_change_seq, 1);
+        assert_eq!(sync_state.last_synced_seq, 0);
 
         drop(reopened);
         let _ = fs::remove_dir_all(dir);
@@ -1356,11 +2010,164 @@ mod tests {
 
         let store = DataStore::open_at_dir(dir.clone()).unwrap();
         let cfg = store.get_settings().unwrap();
-        assert_eq!(cfg.schema_version, 3);
+        assert_eq!(cfg.schema_version, 4);
         assert_eq!(cfg.reminder_lead_minutes, 10);
         assert!(cfg.close_to_tray);
         let day = store.get_day("2026-11-27").unwrap();
         assert_eq!(day.memos[0].reminder_time, None);
+
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_v3_to_v4_migration_tombstones_siblings_and_restore_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "local_schedule_mig_v3_v4_{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("data.sqlite");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE schema_version (version INTEGER NOT NULL);
+                INSERT INTO schema_version (version) VALUES (3);
+                CREATE TABLE weekly_focus (
+                    id TEXT PRIMARY KEY,
+                    week_start TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    target_text TEXT,
+                    status_note TEXT,
+                    is_done INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE daily_task (
+                    id TEXT PRIMARY KEY,
+                    task_date TEXT NOT NULL,
+                    start_time TEXT NOT NULL,
+                    end_time TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    is_done INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE daily_memo (
+                    id TEXT PRIMARY KEY,
+                    memo_date TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    reminder_time TEXT,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE memo_reminder_fired (
+                    memo_id TEXT PRIMARY KEY,
+                    fired_key TEXT NOT NULL,
+                    fired_at TEXT NOT NULL
+                );
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO daily_task VALUES ('late-task', '2026-12-01', '14:00', '15:00', '下午评审', 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                ",
+            )
+            .unwrap();
+        }
+
+        let mut store = DataStore::open_at_dir(dir.clone()).unwrap();
+        assert_eq!(store.get_settings().unwrap().schema_version, 4);
+        let init_sync = store.get_sync_state().unwrap();
+        assert_eq!(init_sync.local_change_seq, 1);
+        assert_eq!(init_sync.last_synced_seq, 0);
+
+        // Inserting earlier task updates sibling sort_order AND updated_at
+        let early = store
+            .upsert_task(
+                None,
+                "2026-12-01".to_string(),
+                "09:00".to_string(),
+                "10:00".to_string(),
+                "晨会".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        let day = store.get_day("2026-12-01").unwrap();
+        assert_eq!(day.tasks.len(), 2);
+        assert_eq!(day.tasks[0].id, early.id);
+        assert_eq!(day.tasks[1].id, "late-task");
+        assert_eq!(day.tasks[1].sort_order, 1);
+        assert_ne!(day.tasks[1].updated_at, "2026-12-01T00:00:00Z");
+
+        // Delete creates tombstone and bumps local_change_seq; upsert with same id clears tombstone
+        let seq_before_del = store.get_sync_state().unwrap().local_change_seq;
+        store.delete_task(&early.id).unwrap();
+        let (snap, seq_after_del) = store.export_sync_snapshot("Mac").unwrap();
+        assert_eq!(seq_after_del, seq_before_del + 1);
+        assert!(snap
+            .tombstones
+            .iter()
+            .any(|t| t.entity_type == "task" && t.entity_id == early.id));
+
+        store
+            .upsert_task(
+                Some(early.id.clone()),
+                "2026-12-01".to_string(),
+                "09:00".to_string(),
+                "10:00".to_string(),
+                "晨会重建".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        let (snap_rebuilt, _) = store.export_sync_snapshot("Mac").unwrap();
+        assert!(!snap_rebuilt
+            .tombstones
+            .iter()
+            .any(|t| t.entity_type == "task" && t.entity_id == early.id));
+
+        // Bound account + restore_all generates tombstones for removed records and refreshes updated_at
+        store
+            .set_account_bound(&GoogleAccountProfile {
+                sub: "sub-1".to_string(),
+                email: "a@example.com".to_string(),
+                name: "User A".to_string(),
+                avatar_url: None,
+            })
+            .unwrap();
+        let old_backup = BackupPayload {
+            exported_at: "2026-01-01T00:00:00Z".to_string(),
+            schema_version: 3,
+            weekly_focus: vec![],
+            daily_task: vec![DailyTask {
+                id: "restored-only".to_string(),
+                task_date: "2026-12-01".to_string(),
+                start_time: "11:00".to_string(),
+                end_time: "12:00".to_string(),
+                title: "旧备份恢复".to_string(),
+                is_done: false,
+                sort_order: 0,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            }],
+            daily_memo: vec![],
+        };
+        store.restore_all(old_backup).unwrap();
+        let (post_restore, _) = store.export_sync_snapshot("Mac").unwrap();
+        assert_eq!(post_restore.daily_task.len(), 1);
+        assert_ne!(post_restore.daily_task[0].updated_at, "2026-01-01T00:00:00Z");
+        assert!(post_restore
+            .tombstones
+            .iter()
+            .any(|t| t.entity_id == "late-task"));
+        assert!(post_restore
+            .tombstones
+            .iter()
+            .any(|t| t.entity_id == early.id));
 
         drop(store);
         let _ = fs::remove_dir_all(dir);

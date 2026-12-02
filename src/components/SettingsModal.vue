@@ -3,9 +3,13 @@ import { computed, onMounted, ref, watch } from 'vue';
 import {
   ArrowUpCircle,
   Bell,
+  Cloud,
+  CloudOff,
   Database,
   FolderOpen,
   HardDrive,
+  LogIn,
+  LogOut,
   RefreshCw,
   ShieldCheck,
   X,
@@ -17,6 +21,7 @@ import {
 } from '@/services/notificationHelper';
 import { isTauriRuntime, scheduleApi } from '@/services/scheduleApi';
 import { useScheduleStore } from '@/stores/scheduleStore';
+import { useSyncStore } from '@/stores/syncStore';
 import { useUpdaterStore } from '@/stores/updaterStore';
 
 const emit = defineEmits<{
@@ -25,10 +30,15 @@ const emit = defineEmits<{
 }>();
 
 const store = useScheduleStore();
+const sync = useSyncStore();
 const updater = useUpdaterStore();
 const dirInput = ref(store.settings.dataDir);
 const leadMinutesInput = ref(store.settings.reminderLeadMinutes);
 const closeToTrayInput = ref(store.settings.closeToTray);
+const autoSyncInput = ref(sync.status.autoSyncEnabled);
+const syncIntervalInput = ref(sync.status.syncIntervalSecs);
+const confirmLogout = ref(false);
+const avatarFailed = ref(false);
 const notifPerm = ref<NotificationPermissionStatus>('unsupported');
 const deliveryError = ref<string | null>(null);
 
@@ -38,9 +48,63 @@ const errorMsg = ref('');
 const reminderErrMsg = ref('');
 
 const isDesktop = computed(() => isTauriRuntime());
-const runtimeMode = computed(() =>
-  isDesktop.value ? '桌面本地 SQLite 模式' : '浏览器预览模式（LocalStorage 持久化）'
+const runtimeMode = computed(() => {
+  if (!isDesktop.value) {
+    return '浏览器预览模式（LocalStorage 持久化，登录同步仅桌面端可用）';
+  }
+  return sync.isSignedIn ? '桌面本地 SQLite + Google 云盘同步' : '桌面本地 SQLite 模式';
+});
+
+const syncIntervalPresets = [
+  { label: '1 分钟', secs: 60 },
+  { label: '5 分钟', secs: 300 },
+  { label: '15 分钟', secs: 900 },
+];
+
+const syncLastAtLabel = computed(() => {
+  const raw = sync.status.lastSyncAt;
+  if (!raw) return '尚未同步';
+  const ts = Date.parse(raw);
+  if (Number.isNaN(ts)) return raw;
+  return new Date(ts).toLocaleString('zh-CN');
+});
+
+const syncRemoteStatusLabel = computed(() => {
+  if (!sync.isSignedIn) return '未连接';
+  if (sync.isAuthExpired) return '授权已过期，需重新登录';
+  if (sync.isOffline) return '离线（待网络恢复后自动同步）';
+  if (sync.isSyncing) return '同步中…';
+  return sync.status.hasRemoteFile ? '云端快照已就绪 (appDataFolder)' : '云端尚未初始化快照';
+});
+
+watch(
+  () => [sync.status.autoSyncEnabled, sync.status.syncIntervalSecs],
+  ([enabled, secs]) => {
+    autoSyncInput.value = Boolean(enabled);
+    syncIntervalInput.value = Number(secs);
+  }
 );
+
+watch(
+  () => sync.status.account?.avatarUrl,
+  () => {
+    avatarFailed.value = false;
+  }
+);
+
+async function applySyncSettings(): Promise<void> {
+  await sync.updateSyncSettings(autoSyncInput.value, syncIntervalInput.value);
+}
+
+async function setSyncInterval(secs: number): Promise<void> {
+  syncIntervalInput.value = secs;
+  await applySyncSettings();
+}
+
+async function handleLogoutConfirm(): Promise<void> {
+  confirmLogout.value = false;
+  await sync.logout();
+}
 
 const leadPresets = [
   { label: '准点', minutes: 0 },
@@ -135,7 +199,7 @@ function jumpToExport(): void {
       <header class="modal-header">
         <div>
           <h2 class="modal-title">设置</h2>
-          <p class="modal-subtitle">数据纯本地存储</p>
+          <p class="modal-subtitle">本地优先 · 可选 Google 云盘同步</p>
         </div>
         <button type="button" class="icon-btn" title="关闭" @click="emit('close')">
           <X :size="16" />
@@ -146,6 +210,149 @@ function jumpToExport(): void {
         <div class="runtime-banner">
           <ShieldCheck :size="15" />
           <span>{{ runtimeMode }}</span>
+        </div>
+
+        <div class="sync-card">
+          <div class="sync-head">
+            <div class="setting-label">
+              <Cloud v-if="sync.isSupported" :size="14" />
+              <CloudOff v-else :size="14" />
+              <span>账号与 Google 云盘同步</span>
+            </div>
+            <template v-if="sync.isSupported">
+              <button
+                v-if="sync.isAuthenticating"
+                type="button"
+                class="btn"
+                @click="sync.cancelLogin()"
+              >
+                取消登录
+              </button>
+              <button
+                v-else-if="!sync.isSignedIn || sync.isAuthExpired"
+                type="button"
+                class="btn btn-primary"
+                :disabled="sync.busy"
+                @click="sync.startLogin()"
+              >
+                <LogIn :size="13" />
+                <span>{{ sync.isAuthExpired ? '重新登录 Google' : '使用 Google 账号登录' }}</span>
+              </button>
+              <template v-else>
+                <button
+                  v-if="!confirmLogout"
+                  type="button"
+                  class="btn"
+                  :disabled="sync.busy"
+                  @click="confirmLogout = true"
+                >
+                  <LogOut :size="13" />
+                  <span>退出登录</span>
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="btn btn-danger"
+                  :disabled="sync.busy"
+                  @click="handleLogoutConfirm()"
+                >
+                  确认退出
+                </button>
+              </template>
+            </template>
+          </div>
+
+          <p v-if="!sync.isSupported" class="sub-desc">
+            Google 账号登录与云盘自动同步仅桌面客户端可用；当前浏览器预览模式继续通过 LocalStorage 保存本地数据。
+          </p>
+
+          <p v-else-if="!sync.isSignedIn" class="sub-desc">
+            登录后通过您的个人 Google Drive 应用专属空间（<code>appDataFolder</code>）在 macOS 与 Windows 间自动同步日程，不读取任何其他网盘文件。
+          </p>
+
+          <template v-else>
+            <div class="sync-account-bar">
+              <img
+                v-if="sync.status.account?.avatarUrl && !avatarFailed"
+                :src="sync.status.account.avatarUrl"
+                alt="Google 头像"
+                class="sync-avatar-img"
+                @error="avatarFailed = true"
+              />
+              <span v-else class="sync-avatar-char">
+                {{ (sync.status.account?.name || sync.status.account?.email || 'G').charAt(0).toUpperCase() }}
+              </span>
+              <div class="sync-account-info">
+                <span class="sub-label">{{ sync.status.account?.name }}</span>
+                <span class="sub-desc">{{ sync.status.account?.email }}</span>
+              </div>
+            </div>
+
+            <label class="tray-toggle-row sync-toggle-row">
+              <div class="reminder-info">
+                <span class="sub-label">开启自动同步</span>
+                <span class="sub-desc">启动 3 秒、编辑停顿 4 秒防抖、窗口聚焦及后台定时自动对账</span>
+              </div>
+              <input
+                v-model="autoSyncInput"
+                type="checkbox"
+                class="tray-checkbox"
+                @change="applySyncSettings()"
+              />
+            </label>
+
+            <div class="reminder-row">
+              <div class="reminder-info">
+                <span class="sub-label">后台定时轮询间隔</span>
+              </div>
+              <div class="preset-row">
+                <button
+                  v-for="item in syncIntervalPresets"
+                  :key="item.secs"
+                  type="button"
+                  class="preset-chip"
+                  :class="{ active: syncIntervalInput === item.secs }"
+                  :disabled="!autoSyncInput"
+                  @click="setSyncInterval(item.secs)"
+                >
+                  {{ item.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="sync-detail-list">
+              <div class="info-row">
+                <span class="info-key">云端文件状态</span>
+                <span class="info-val">{{ syncRemoteStatusLabel }}</span>
+              </div>
+              <div class="info-row">
+                <span class="info-key">上次同步时间</span>
+                <span class="info-val tabular-nums">{{ syncLastAtLabel }}</span>
+              </div>
+              <div class="info-row">
+                <span class="info-key">本地待同步变更</span>
+                <span class="info-val tabular-nums">{{ sync.status.pendingChanges }} 项</span>
+              </div>
+            </div>
+
+            <p v-if="sync.status.lastError" class="err-msg">{{ sync.status.lastError }}</p>
+
+            <div class="sync-action-row">
+              <button
+                type="button"
+                class="btn btn-primary"
+                :disabled="sync.isSyncing || sync.busy || sync.isAuthExpired"
+                @click="sync.triggerSyncNow()"
+              >
+                <RefreshCw :size="13" :class="{ spinning: sync.isSyncing }" />
+                <span>{{ sync.isSyncing ? '同步中…' : '立即同步' }}</span>
+              </button>
+              <button type="button" class="btn" @click="sync.openBackupsDir()">
+                <FolderOpen :size="13" />
+                <span>查看本地同步前备份目录</span>
+              </button>
+            </div>
+          </template>
         </div>
 
         <div class="reminder-card">
@@ -417,6 +624,7 @@ function jumpToExport(): void {
   font-weight: 500;
 }
 
+.sync-card,
 .reminder-card,
 .info-card,
 .update-card {
@@ -725,5 +933,68 @@ function jumpToExport(): void {
   justify-content: space-between;
   align-items: center;
   padding-top: 4px;
+}
+
+.sync-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sync-account-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+}
+
+.sync-avatar-img,
+.sync-avatar-char {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.sync-avatar-img {
+  object-fit: cover;
+  border: 1px solid var(--border-hairline);
+}
+
+.sync-avatar-char {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.sync-account-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sync-toggle-row {
+  padding-top: 8px;
+}
+
+.sync-detail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sync-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
 }
 </style>

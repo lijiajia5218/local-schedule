@@ -7,5 +7,7 @@ src-tauri/gen/
 *.sqlite
 *.sqlite-journal
 *.local
+.env.local
+src-tauri/.oauth.local.json
 doc/
 temp/

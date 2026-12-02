@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, NaiveDate, Weekday};
 
@@ -109,4 +109,82 @@ pub fn write_json_backup(exports_dir: &PathBuf, payload: &BackupPayload) -> Resu
     fs::write(&target_path, json.as_bytes())
         .map_err(|e| format!("写入 JSON 备份失败: {}", e))?;
     Ok(target_path.to_string_lossy().to_string())
+}
+
+/// Writes a pre-sync safety snapshot to `<data_dir>/backups/pre-sync-YYYYMMDD-HHMMSS.json`
+/// and retains at most the 5 most recent `pre-sync-*.json` backups.
+pub fn write_pre_sync_backup(backups_dir: &Path, payload: &BackupPayload) -> Result<String, String> {
+    fs::create_dir_all(backups_dir).map_err(|e| format!("创建同步备份目录失败: {}", e))?;
+    let json = serde_json::to_string_pretty(payload)
+        .map_err(|e| format!("序列化同步安全备份失败: {}", e))?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut target_path = backups_dir.join(format!("pre-sync-{}.json", stamp));
+    if target_path.exists() {
+        let millis = chrono::Local::now().timestamp_subsec_millis();
+        target_path = backups_dir.join(format!("pre-sync-{}-{:03}.json", stamp, millis));
+    }
+    fs::write(&target_path, json.as_bytes())
+        .map_err(|e| format!("写入同步安全备份失败: {}", e))?;
+
+    if let Ok(entries) = fs::read_dir(backups_dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.starts_with("pre-sync-") && s.ends_with(".json"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        files.sort_by(|a, b| {
+            let name_a = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let name_b = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name_b.cmp(name_a)
+        });
+        for stale in files.into_iter().skip(5) {
+            let _ = fs::remove_file(stale);
+        }
+    }
+
+    Ok(target_path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn test_write_pre_sync_backup_keeps_latest_five() {
+        let dir = std::env::temp_dir().join(format!("ls_presync_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        for i in 1..=6 {
+            let p = dir.join(format!("pre-sync-20261201-00000{}.json", i));
+            fs::write(&p, b"{}").unwrap();
+        }
+        let payload = BackupPayload {
+            exported_at: "2026-12-03T00:00:00Z".to_string(),
+            schema_version: 4,
+            weekly_focus: vec![],
+            daily_task: vec![],
+            daily_memo: vec![],
+        };
+        let written = write_pre_sync_backup(&dir, &payload).unwrap();
+        assert!(Path::new(&written).exists());
+
+        let count = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|s| s.starts_with("pre-sync-") && s.ends_with(".json"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(count, 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

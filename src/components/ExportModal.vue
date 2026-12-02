@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-vue-next';
 import { useScheduleStore } from '@/stores/scheduleStore';
+import { useSyncStore } from '@/stores/syncStore';
 import type { BackupPayload } from '@/types/schedule';
 
 const emit = defineEmits<{
@@ -18,6 +19,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useScheduleStore();
+const sync = useSyncStore();
 const activeTab = ref<'markdown' | 'json'>('markdown');
 const copied = ref(false);
 const busy = ref(false);
@@ -248,6 +250,9 @@ async function confirmRestore(): Promise<void> {
               包含 {{ pendingRestorePayload.weeklyFocus.length }} 条周重点、
               {{ pendingRestorePayload.dailyTask.length }} 条日任务、
               {{ pendingRestorePayload.dailyMemo.length }} 条日备忘。当前全部数据将被替换。
+              <template v-if="sync.isSignedIn">
+                <strong>已开启 Google 云盘同步：恢复后将在下次同步时以恢复结果更新云端。</strong>
+              </template>
             </p>
             <div class="warn-actions">
               <button

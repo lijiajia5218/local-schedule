@@ -76,7 +76,7 @@ export const useScheduleStore = defineStore('schedule', () => {
     dataDir: '~/Documents/本地日程',
     dbPath: '~/Documents/本地日程/data.sqlite',
     exportsDir: '~/Documents/本地日程/exports',
-    schemaVersion: 3,
+    schemaVersion: 4,
     reminderLeadMinutes: 10,
     closeToTray: true,
   });
@@ -84,6 +84,8 @@ export const useScheduleStore = defineStore('schedule', () => {
   const loading = ref(false);
   const pendingDeletes = ref<PendingDeleteItem[]>([]);
   const toasts = ref<ToastNotice[]>([]);
+  const activeInlineEditCount = ref(0);
+  const pendingRemoteRefresh = ref(false);
 
   const hideWeekends = ref<boolean>(readHideWeekendsPref());
   const expandedWeekendWeeks = ref<Record<string, boolean>>({});
@@ -221,7 +223,7 @@ export const useScheduleStore = defineStore('schedule', () => {
     }
   }
 
-  async function init(): Promise<void> {
+  async function reloadVisibleData(): Promise<void> {
     await Promise.all([
       loadWeeks(visibleWeekStarts.value),
       scheduleApi
@@ -231,6 +233,32 @@ export const useScheduleStore = defineStore('schedule', () => {
         })
         .catch(() => {}),
     ]);
+  }
+
+  function isEditingInline(): boolean {
+    if (activeInlineEditCount.value > 0) return true;
+    if (typeof document === 'undefined') return false;
+    const active = document.activeElement as HTMLElement | null;
+    if (!active) return false;
+    const isInput =
+      active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable;
+    return isInput && Boolean(active.closest('.app-main'));
+  }
+
+  function beginInlineEdit(): void {
+    activeInlineEditCount.value += 1;
+  }
+
+  async function endInlineEdit(): Promise<void> {
+    activeInlineEditCount.value = Math.max(0, activeInlineEditCount.value - 1);
+    if (activeInlineEditCount.value === 0 && pendingRemoteRefresh.value) {
+      pendingRemoteRefresh.value = false;
+      await reloadVisibleData();
+    }
+  }
+
+  async function init(): Promise<void> {
+    await reloadVisibleData();
     triggerScrollToWeek(activeWeekStart.value);
   }
 
@@ -623,6 +651,8 @@ export const useScheduleStore = defineStore('schedule', () => {
     loading,
     pendingDeletes,
     toasts,
+    activeInlineEditCount,
+    pendingRemoteRefresh,
     hideWeekends,
     canStepNext,
     toggleHideWeekends,
@@ -635,6 +665,11 @@ export const useScheduleStore = defineStore('schedule', () => {
     markdownForWeek,
     pushToast,
     init,
+    reloadVisibleData,
+    isEditingInline,
+    beginInlineEdit,
+    endInlineEdit,
+    flushPendingDeletes,
     loadWeek,
     loadWeeks,
     loadEarlierWeeks,

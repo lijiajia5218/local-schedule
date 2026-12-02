@@ -1,7 +1,7 @@
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WeeklyFocus {
     pub id: String,
@@ -15,7 +15,7 @@ pub struct WeeklyFocus {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyTask {
     pub id: String,
@@ -30,7 +30,7 @@ pub struct DailyTask {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyMemo {
     pub id: String,
@@ -91,6 +91,144 @@ pub struct DueMemoReminder {
     pub content: String,
     pub lead_minutes: i64,
     pub fired_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncTombstone {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub deleted_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedSettings {
+    pub reminder_lead_minutes: i64,
+    #[serde(default)]
+    pub reminder_lead_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSnapshotV1 {
+    pub format_version: i64,
+    pub schema_version: i64,
+    pub revision: i64,
+    pub exported_at: String,
+    pub device_id: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub weekly_focus: Vec<WeeklyFocus>,
+    #[serde(default)]
+    pub daily_task: Vec<DailyTask>,
+    #[serde(default)]
+    pub daily_memo: Vec<DailyMemo>,
+    #[serde(default)]
+    pub tombstones: Vec<SyncTombstone>,
+    #[serde(default)]
+    pub synced_settings: Option<SyncedSettings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStateRecord {
+    pub device_id: String,
+    pub account_sub: Option<String>,
+    pub last_synced_account_sub: Option<String>,
+    pub account_email: Option<String>,
+    pub account_name: Option<String>,
+    pub account_avatar_url: Option<String>,
+    pub auto_sync_enabled: bool,
+    pub sync_interval_secs: i64,
+    pub remote_file_id: Option<String>,
+    pub remote_md5: Option<String>,
+    pub remote_modified_time: Option<String>,
+    pub remote_version: Option<String>,
+    pub remote_revision: i64,
+    pub local_change_seq: i64,
+    pub last_synced_seq: i64,
+    pub last_sync_at: Option<String>,
+    pub last_sync_status: String,
+    pub last_sync_error: Option<String>,
+    pub reminder_lead_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleAccountProfile {
+    pub sub: String,
+    pub email: String,
+    pub name: String,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatusSnapshot {
+    pub supported: bool,
+    pub state: String,
+    pub account: Option<GoogleAccountProfile>,
+    pub device_id: String,
+    pub device_name: String,
+    pub auto_sync_enabled: bool,
+    pub sync_interval_secs: i64,
+    pub last_sync_at: Option<String>,
+    pub pending_changes: i64,
+    pub has_remote_file: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncEntityCounts {
+    pub weekly_focus: usize,
+    pub daily_task: usize,
+    pub daily_memo: usize,
+}
+
+impl SyncEntityCounts {
+    pub fn total(&self) -> usize {
+        self.weekly_focus + self.daily_task + self.daily_memo
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirstSyncProbeResult {
+    pub local_counts: SyncEntityCounts,
+    pub remote_counts: Option<SyncEntityCounts>,
+    pub remote_modified_at: Option<String>,
+    pub has_local_data: bool,
+    pub has_remote_data: bool,
+    pub switched_account: bool,
+    pub previous_account_sub: Option<String>,
+    pub needs_user_choice: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FirstSyncStrategy {
+    Merge,
+    PreferRemote,
+    PreferLocal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResultSummary {
+    pub status: String,
+    pub applied_remote_count: usize,
+    pub pushed_remote: bool,
+    pub revision: i64,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDataUpdatedEvent {
+    pub applied_remote_count: usize,
+    pub synced_at: String,
 }
 
 pub fn build_fired_key(memo_date: &str, reminder_time: &str, lead_minutes: i64) -> String {

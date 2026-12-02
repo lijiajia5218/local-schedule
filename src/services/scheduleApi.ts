@@ -360,7 +360,7 @@ function defaultLocalSettings(dataDir = '~/Documents/本地日程'): AppSettings
     dataDir,
     dbPath: `${dataDir}/data.sqlite`,
     exportsDir: `${dataDir}/exports`,
-    schemaVersion: 3,
+    schemaVersion: 4,
     reminderLeadMinutes: 10,
     closeToTray: true,
   };
@@ -382,7 +382,7 @@ function readLocalSettings(): AppSettings {
       dataDir: parsed.dataDir ?? initial.dataDir,
       dbPath: parsed.dbPath ?? initial.dbPath,
       exportsDir: parsed.exportsDir ?? initial.exportsDir,
-      schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 3,
+      schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 4,
       reminderLeadMinutes:
         typeof parsed.reminderLeadMinutes === 'number' ? parsed.reminderLeadMinutes : 10,
       closeToTray: typeof parsed.closeToTray === 'boolean' ? parsed.closeToTray : true,
