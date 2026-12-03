@@ -318,13 +318,13 @@ async function confirmRestore(): Promise<void> {
 
 .modal-title {
   margin: 0;
-  font-size: 16px;
-  font-weight: 700;
+  font-size: var(--text-xl);
+  font-weight: var(--weight-semibold);
 }
 
 .modal-subtitle {
   margin: 2px 0 0;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--text-tertiary);
 }
 
@@ -364,7 +364,7 @@ async function confirmRestore(): Promise<void> {
 
 .helper-text {
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   color: var(--text-secondary);
 }
 
@@ -412,13 +412,13 @@ async function confirmRestore(): Promise<void> {
 
 .block-info h3 {
   margin: 0 0 3px;
-  font-size: 14px;
-  font-weight: 600;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
 }
 
 .block-info p {
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   color: var(--text-secondary);
 }
 
@@ -442,13 +442,13 @@ async function confirmRestore(): Promise<void> {
   align-items: center;
   gap: 7px;
   color: var(--danger);
-  font-weight: 600;
-  font-size: 13px;
+  font-weight: var(--weight-semibold);
+  font-size: var(--text-base);
 }
 
 .warn-detail {
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   color: var(--text-secondary);
 }
 
@@ -459,7 +459,7 @@ async function confirmRestore(): Promise<void> {
 
 .error-text {
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   color: var(--danger);
 }
 </style>

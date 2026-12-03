@@ -2,8 +2,11 @@
 
 轻量级本地日程管理桌面客户端（支持 **macOS + Windows**），基于 **Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite (`rusqlite`)** 构建。坚持 Local-First 本地优先存储，同时支持可选的 Google 账号登录与个人 Google Drive 云盘自动同步。
 
-## 核心特性（v0.6.0）
+## 核心特性（v0.6.1）
 
+- **双端最佳字体与紧凑整数排版（v0.6.1）**：
+  - 遵循「展现即最佳」原则，针对系统渲染引擎差异采用双端各自最优方案：macOS 原生 `SF Pro Text` + `PingFang SC` + `SF Mono`；Windows 按需离线打包 `Inter Variable` + `Noto Sans SC Variable`（思源黑体可变版，彻底替代微软雅黑 `700` 粗黑断崖）+ `Cascadia Mono`。
+  - 全站清零 `.5px` 非整数字号与中文负字距，启用 `font-synthesis-weight: none` 禁用伪粗体，周重点标题以 `14px / Medium 500` 清秀呈现，待办、备忘与时间胶囊层次分明。
 - **Google 账号登录与 Google 云盘自动同步（v0.6.0）**：
   - **可选登录与零后端隐私**：遵循 RFC 8252 系统浏览器 OAuth 2.0 + PKCE（S256）+ Loopback 回调登录，凭据安全存入系统钥匙串 / Windows 凭据管理器（`keyring`）；仅申请最小权限 `drive.appdata`，数据保存在个人 Google Drive 隐藏空间 `appDataFolder`（`local-schedule-sync-v1.json`），不访问任何其他网盘文件。
   - **全自动跨端对账与防误删**：基于数据库 Schema v4 + 删除墓碑（`sync_tombstone`）+ 确定性 UTC LWW 合并引擎，支持启动 3 秒静默同步、编辑停顿 4 秒防抖推送、后台定时轮询、窗口聚焦唤醒与退出 3 秒刷盘；本地变更写入前自动生成最多保留 5 份的 `pre-sync-*.json` 安全备份。

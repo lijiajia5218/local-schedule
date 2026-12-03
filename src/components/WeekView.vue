@@ -94,8 +94,8 @@ watch(
   border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-tertiary);
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
   transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
 }
 

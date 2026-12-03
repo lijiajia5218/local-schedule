@@ -58,7 +58,7 @@ const store = useScheduleStore();
   border-radius: var(--radius-md);
   background: #23272f;
   color: #f6f5f1;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   box-shadow: var(--shadow-md);
 }
 
@@ -83,8 +83,8 @@ const store = useScheduleStore();
   border-radius: var(--radius-xs);
   background: rgba(255, 255, 255, 0.14);
   color: #cbd8e6;
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
   transition: background-color 0.12s ease, color 0.12s ease;
 }
 

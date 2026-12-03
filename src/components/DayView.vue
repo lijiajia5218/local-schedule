@@ -673,15 +673,15 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 
 .day-title {
   margin: 0;
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: -0.015em;
+  font-size: var(--text-2xl);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.005em;
   color: var(--text-ink);
 }
 
 .tag-today {
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
   padding: 2px 9px;
   border-radius: var(--radius-pill);
   background: var(--accent);
@@ -689,8 +689,8 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 }
 
 .tag-weekend {
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
   padding: 2px 9px;
   border-radius: var(--radius-pill);
   background: var(--bg-muted);
@@ -748,8 +748,8 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  font-size: 14px;
-  font-weight: 600;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
   color: var(--text-primary);
 }
 
@@ -864,9 +864,9 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 
 .time-badge {
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  font-weight: 600;
-  padding: 2.5px 9px;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  padding: 2px 9px;
   border-radius: var(--radius-xs);
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
@@ -884,15 +884,15 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 .task-name {
   flex: 1;
   min-width: 0;
-  font-size: 14.5px;
-  font-weight: 500;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-medium);
   line-height: 1.5;
   color: var(--text-ink);
 }
 
 .day-task-row.is-done .task-name {
   color: var(--text-tertiary);
-  font-weight: 400;
+  font-weight: var(--weight-regular);
   text-decoration: line-through;
 }
 
@@ -902,7 +902,7 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 
 .bullet {
   color: var(--accent);
-  font-weight: 700;
+  font-weight: var(--weight-semibold);
   font-size: 18px;
   line-height: 1;
 }
@@ -910,8 +910,8 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 .memo-content {
   flex: 1;
   min-width: 0;
-  font-size: 14px;
-  line-height: 1.58;
+  font-size: var(--text-md);
+  line-height: 1.6;
   color: var(--text-memo);
   display: inline-flex;
   flex-wrap: wrap;
@@ -930,8 +930,8 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
   border: 1px solid var(--warning-border);
   color: var(--warning);
   font-family: var(--font-mono);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
 }
 
 .doc-compose {
@@ -947,7 +947,7 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
   border: none;
   background: transparent;
   outline: none;
-  font-size: 13.5px;
+  font-size: var(--text-md);
   color: var(--text-primary);
 }
 
@@ -961,13 +961,13 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
 
 .doc-err {
   margin: 4px 0 0;
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--danger);
 }
 
 .ghost-entry {
   padding: 6px 10px;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   color: var(--text-placeholder);
   user-select: none;
 }

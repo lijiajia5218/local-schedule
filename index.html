@@ -5,8 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>本地日程 · LocalSchedule</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      (function () {
+        var ua = (navigator.platform || navigator.userAgent || '');
+        document.documentElement.dataset.platform = /Mac|iPhone|iPad|iPod/i.test(ua)
+          ? 'macos'
+          : 'windows';
+      })();
+    </script>
   </head>
-  <body style="background-color: #f6f8fb; margin: 0;">
+  <body style="background-color: #f6f5f1; margin: 0;">
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

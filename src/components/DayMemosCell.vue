@@ -367,8 +367,8 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
   gap: 6px;
   padding: 4px 7px;
   border-radius: var(--radius-sm);
-  font-size: 12.5px;
-  line-height: 1.54;
+  font-size: var(--text-base);
+  line-height: 1.55;
   color: var(--text-memo);
   cursor: grab;
   transition: background-color 0.12s ease;
@@ -393,9 +393,9 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
 
 .memo-dot {
   color: var(--accent);
-  font-weight: 700;
-  font-size: 16px;
-  line-height: 1.2;
+  font-weight: var(--weight-semibold);
+  font-size: var(--text-xl);
+  line-height: 1.25;
   flex-shrink: 0;
 }
 
@@ -420,8 +420,8 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
   border: 1px solid var(--warning-border);
   color: var(--warning);
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
   line-height: 1;
 }
 
@@ -464,7 +464,7 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
   border: none;
   background: transparent;
   padding: 1px 0;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   line-height: 1.45;
   color: var(--text-primary);
   outline: none;
@@ -480,8 +480,8 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
 
 .doc-feedback {
   margin: 2px 0 0;
-  font-size: 11px;
-  line-height: 1.3;
+  font-size: var(--text-xs);
+  line-height: 1.35;
   color: var(--text-tertiary);
 }
 
@@ -492,7 +492,7 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
 .blank-affordance {
   margin-top: auto;
   padding: 3px 4px 0;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--text-placeholder);
   opacity: 0;
   transition: opacity 0.14s ease;

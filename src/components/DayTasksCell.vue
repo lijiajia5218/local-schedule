@@ -424,9 +424,9 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
 .task-time {
   display: inline-block;
   font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  letter-spacing: 0;
   color: var(--accent);
   background: var(--accent-soft);
   border: 1px solid rgba(74, 100, 130, 0.14);
@@ -444,17 +444,17 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
 }
 
 .task-title {
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1.48;
-  letter-spacing: -0.005em;
+  font-size: var(--text-base);
+  font-weight: var(--weight-regular);
+  line-height: 1.5;
+  letter-spacing: 0;
   color: var(--text-ink);
   word-break: break-word;
 }
 
 .task-card.is-done .task-title {
   color: var(--text-tertiary);
-  font-weight: 400;
+  font-weight: var(--weight-regular);
   text-decoration: line-through;
 }
 
@@ -502,7 +502,7 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
   border: none;
   background: transparent;
   padding: 2px 0;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   line-height: 1.45;
   color: var(--text-primary);
   outline: none;
@@ -518,8 +518,8 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
 
 .doc-feedback {
   margin: 2px 0 0;
-  font-size: 11px;
-  line-height: 1.3;
+  font-size: var(--text-xs);
+  line-height: 1.35;
   color: var(--text-tertiary);
 }
 
@@ -530,7 +530,7 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
 .blank-affordance {
   margin-top: auto;
   padding: 4px 4px 0;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--text-placeholder);
   opacity: 0;
   transition: opacity 0.14s ease;

@@ -302,9 +302,9 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   border-radius: var(--radius-pill);
   background: rgba(74, 100, 130, 0.075);
   border: 1px solid rgba(74, 100, 130, 0.14);
-  font-size: 12px;
+  font-size: var(--text-sm);
   line-height: 1.35;
-  font-weight: 600;
+  font-weight: var(--weight-medium);
   color: var(--accent);
   white-space: nowrap;
   flex-shrink: 0;
@@ -388,10 +388,10 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
 }
 
 .focus-name {
-  font-size: 13.5px;
-  font-weight: 600;
-  line-height: 1.45;
-  letter-spacing: -0.01em;
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  line-height: 1.5;
+  letter-spacing: 0.005em;
   color: var(--text-ink);
 }
 
@@ -409,8 +409,8 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   color: var(--accent);
-  font-size: 11.5px;
-  font-weight: 550;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
 }
 
 .focus-row.is-done .target-chip {
@@ -421,7 +421,7 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
 }
 
 .status-note {
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--warning);
   background: var(--warning-soft);
   border: 1px solid var(--warning-border);
@@ -431,7 +431,7 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   align-items: center;
   gap: 5px;
   border-radius: var(--radius-pill);
-  font-weight: 550;
+  font-weight: var(--weight-medium);
 }
 
 .status-note::before {
@@ -459,7 +459,7 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   align-items: center;
   min-height: 26px;
   padding: 0 8px;
-  font-size: 12px;
+  font-size: var(--text-sm);
   line-height: 1.4;
   color: var(--text-placeholder);
   opacity: 0;
@@ -470,7 +470,7 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
 .focus-ghost-line:not(.is-empty) {
   padding-left: 31px;
   min-height: 24px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
 }
 
 .focus-ghost-line.is-empty {
@@ -508,7 +508,7 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   border: none;
   background: transparent;
   padding: 2px 0;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text-primary);
   outline: none;
 }
@@ -524,7 +524,7 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
 .inline-error {
   width: 100%;
   margin: 0;
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--danger);
 }
 </style>

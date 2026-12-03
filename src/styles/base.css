@@ -15,14 +15,19 @@ body,
 html,
 body {
   overscroll-behavior: none;
+  font-synthesis-weight: none;
+  text-rendering: optimizeLegibility;
 }
 
 body {
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size: var(--text-base);
   line-height: 1.5;
   color: var(--text-primary);
   background-color: var(--bg-canvas);
+}
+
+:root[data-platform='macos'] body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -73,8 +78,8 @@ button {
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
   color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 500;
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
   box-shadow: 0 1px 1px rgba(28, 32, 38, 0.02);
   transition: background-color 0.14s cubic-bezier(0.2, 0, 0, 1),
     border-color 0.14s cubic-bezier(0.2, 0, 0, 1),
@@ -170,7 +175,7 @@ button {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text-primary);
   outline: none;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;

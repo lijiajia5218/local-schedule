@@ -594,13 +594,13 @@ function jumpToExport(): void {
 
 .modal-title {
   margin: 0;
-  font-size: 16px;
-  font-weight: 700;
+  font-size: var(--text-xl);
+  font-weight: var(--weight-semibold);
 }
 
 .modal-subtitle {
   margin: 2px 0 0;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--text-tertiary);
 }
 
@@ -620,8 +620,8 @@ function jumpToExport(): void {
   border-radius: var(--radius-md);
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
 }
 
 .sync-card,
@@ -660,15 +660,15 @@ function jumpToExport(): void {
 }
 
 .sub-label {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
   color: var(--text-primary);
 }
 
 .sub-desc {
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--text-tertiary);
-  line-height: 1.4;
+  line-height: 1.45;
 }
 
 .sub-desc code {
@@ -711,8 +711,8 @@ function jumpToExport(): void {
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
   color: var(--text-secondary);
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
   transition: all 0.12s ease;
 }
 
@@ -725,7 +725,7 @@ function jumpToExport(): void {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
 }
 
 .perm-meta {
@@ -735,8 +735,8 @@ function jumpToExport(): void {
 }
 
 .perm-badge {
-  font-size: 11px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
   padding: 1px 8px;
   border-radius: var(--radius-pill);
   background: var(--bg-muted);
@@ -751,7 +751,7 @@ function jumpToExport(): void {
 
 .perm-hint {
   margin: -2px 0 0;
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--text-tertiary);
   line-height: 1.45;
 }
@@ -813,7 +813,7 @@ function jumpToExport(): void {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  font-size: 12.5px;
+  font-size: var(--text-base);
 }
 
 .info-key {
@@ -901,8 +901,8 @@ function jumpToExport(): void {
 }
 
 .new-ver-label {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
   color: var(--accent);
 }
 
@@ -969,8 +969,8 @@ function jumpToExport(): void {
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   color: var(--accent);
-  font-size: 13px;
-  font-weight: 700;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
 }
 
 .sync-account-info {

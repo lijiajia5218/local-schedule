@@ -267,13 +267,13 @@ async function handleConfirmLogout(): Promise<void> {
 }
 
 .pop-title {
-  font-size: 13.5px;
-  font-weight: 650;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
   color: var(--text-primary);
 }
 
 .pop-sub {
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--text-tertiary);
 }
 
@@ -318,8 +318,8 @@ async function handleConfirmLogout(): Promise<void> {
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   color: var(--accent);
-  font-size: 14px;
-  font-weight: 700;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
 }
 
 .account-meta {
@@ -327,8 +327,8 @@ async function handleConfirmLogout(): Promise<void> {
 }
 
 .account-name {
-  font-size: 13px;
-  font-weight: 650;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -336,7 +336,7 @@ async function handleConfirmLogout(): Promise<void> {
 }
 
 .account-email {
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--text-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -383,8 +383,8 @@ async function handleConfirmLogout(): Promise<void> {
 
 .err-box {
   margin: 0;
-  font-size: 11.5px;
-  line-height: 1.4;
+  font-size: var(--text-sm);
+  line-height: 1.45;
   color: var(--danger);
   word-break: break-word;
 }
@@ -403,7 +403,7 @@ async function handleConfirmLogout(): Promise<void> {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: var(--text-sm);
 }
 
 .meta-key {

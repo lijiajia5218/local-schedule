@@ -11,9 +11,9 @@
   --bg-muted: #ebe8e1;
 
   /* Warm Ink Text Hierarchy */
-  --text-ink: #191e24;
+  --text-ink: #181d23;
   --text-primary: #1f242b;
-  --text-memo: #3f4754;
+  --text-memo: #464f5d;
   --text-secondary: #555e6b;
   --text-tertiary: #8a929e;
   --text-placeholder: #b5b0a6;
@@ -48,10 +48,24 @@
   --border-subtle: rgba(31, 36, 43, 0.055);
   --border-strong: rgba(31, 36, 43, 0.16);
 
-  /* Typography */
-  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB',
-    'Microsoft YaHei', sans-serif;
-  --font-mono: 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  /* Typography — Platform-Optimal Default Stack (Windows / Fallback) */
+  --font-sans: 'Inter Variable', 'Noto Sans SC Variable', 'Segoe UI', 'Microsoft YaHei UI',
+    sans-serif;
+  --font-mono: 'Cascadia Mono', 'JetBrains Mono', 'Consolas', ui-monospace, monospace;
+
+  /* Compact Integer Type Scale */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 15px;
+  --text-xl: 16px;
+  --text-2xl: 20px;
+
+  /* Disciplined Weights */
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
 
   /* Radii & Shadows */
   --radius-xs: 5px;
@@ -67,4 +81,10 @@
 
   /* Layout */
   --topbar-height: 56px;
+}
+
+:root[data-platform='macos'] {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB',
+    sans-serif;
+  --font-mono: 'SF Mono', ui-monospace, Menlo, monospace;
 }

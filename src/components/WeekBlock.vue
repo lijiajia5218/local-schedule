@@ -208,15 +208,15 @@ function handleExportClick(): void {
 }
 
 .week-range {
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -0.012em;
-  color: var(--text-primary);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  letter-spacing: 0;
+  color: var(--text-ink);
 }
 
 .current-week-badge {
-  font-size: 11px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
   padding: 1.5px 8px;
   border-radius: var(--radius-pill);
   background: var(--accent-soft);
@@ -326,20 +326,20 @@ function handleExportClick(): void {
 }
 
 .weekday-text {
-  font-size: 12px;
-  font-weight: 500;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
   color: var(--text-tertiary);
   white-space: nowrap;
 }
 
 .day-header.is-today .weekday-text {
   color: var(--accent);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
 }
 
 .day-number {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
   color: var(--text-primary);
   white-space: nowrap;
   line-height: 1;
@@ -355,8 +355,8 @@ function handleExportClick(): void {
   border-radius: var(--radius-pill);
   background: var(--accent);
   color: #ffffff;
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
   box-shadow: 0 1px 2px rgba(74, 100, 130, 0.28);
 }
 
@@ -433,8 +433,8 @@ function handleExportClick(): void {
 
 .rail-label {
   writing-mode: vertical-rl;
-  font-size: 10.5px;
-  font-weight: 500;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
   letter-spacing: 0.1em;
 }
 
@@ -448,8 +448,8 @@ function handleExportClick(): void {
   border-radius: var(--radius-pill);
   background: var(--accent);
   color: #ffffff;
-  font-size: 10px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
   line-height: 1;
 }
 </style>

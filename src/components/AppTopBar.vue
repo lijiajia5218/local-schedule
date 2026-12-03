@@ -384,9 +384,9 @@ onUnmounted(() => {
 }
 
 .brand-title {
-  font-size: 15px;
-  font-weight: 650;
-  letter-spacing: -0.015em;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0;
   color: var(--text-primary);
   white-space: nowrap;
 }
@@ -435,8 +435,8 @@ onUnmounted(() => {
 
 .period-label {
   padding: 0 8px;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
   color: var(--text-primary);
   min-width: 132px;
   text-align: center;
@@ -466,8 +466,8 @@ onUnmounted(() => {
   border-radius: 5px;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
   white-space: nowrap;
   transition: all 0.14s ease;
 }
@@ -480,7 +480,7 @@ onUnmounted(() => {
   background: var(--bg-surface);
   color: var(--text-primary);
   box-shadow: var(--shadow-xs);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
 }
 
 .action-group {
@@ -499,8 +499,8 @@ onUnmounted(() => {
   border: 1px solid var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
   cursor: pointer;
   transition: background-color 0.14s ease;
 }
@@ -589,8 +589,8 @@ onUnmounted(() => {
   justify-content: center;
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 10px;
-  font-weight: 700;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
 }
 
 .sync-dot {
@@ -658,8 +658,8 @@ onUnmounted(() => {
   flex-shrink: 0;
   padding: 1px 7px;
   border-radius: var(--radius-xs);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
 }
 
 .pop-tag.task {
@@ -681,7 +681,7 @@ onUnmounted(() => {
 
 .pop-item code {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   background: var(--bg-surface-subtle);
   border: 1px solid var(--border-subtle);
   padding: 1px 6px;

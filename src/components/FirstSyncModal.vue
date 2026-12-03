@@ -191,8 +191,8 @@ async function choose(strategy: FirstSyncStrategy): Promise<void> {
 
 .modal-title {
   margin: 0;
-  font-size: 16px;
-  font-weight: 700;
+  font-size: var(--text-xl);
+  font-weight: var(--weight-semibold);
 }
 
 .modal-subtitle {
@@ -252,8 +252,8 @@ async function choose(strategy: FirstSyncStrategy): Promise<void> {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
   color: var(--text-primary);
 }
 
@@ -324,14 +324,14 @@ async function choose(strategy: FirstSyncStrategy): Promise<void> {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
-  font-weight: 650;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
   color: var(--text-primary);
 }
 
 .rec-tag {
-  font-size: 10.5px;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
   padding: 1px 6px;
   border-radius: var(--radius-pill);
   background: var(--accent);
@@ -340,7 +340,7 @@ async function choose(strategy: FirstSyncStrategy): Promise<void> {
 
 .st-desc {
   margin-top: 3px;
-  font-size: 12px;
+  font-size: var(--text-sm);
   line-height: 1.45;
   color: var(--text-secondary);
 }
@@ -349,7 +349,7 @@ async function choose(strategy: FirstSyncStrategy): Promise<void> {
   display: flex;
   align-items: flex-start;
   gap: 7px;
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   line-height: 1.45;
   color: var(--text-tertiary);
 }
