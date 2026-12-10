@@ -2,8 +2,11 @@
 
 轻量级本地日程管理桌面客户端（支持 **macOS + Windows**），基于 **Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite (`rusqlite`)** 构建。坚持 Local-First 本地优先存储，同时支持可选的 Google 账号登录与个人 Google Drive 云盘自动同步。
 
-## 核心特性（v0.6.1）
+## 核心特性（v0.6.2）
 
+- **macOS 安装包裁剪与跨端同步防覆盖修复（v0.6.2）**：
+  - 构建期在 macOS 目标下自动排除 Windows 专用离线字体分片（`@fontsource-variable/*`），macOS 客户端零额外字体包体；Windows 端保持离线可变字体完整打包。
+  - 跨设备同步写入本地前在数据库事务内校验 `local_change_seq` 乐观锁，若同步网络请求期间有新保存的备忘或日程则回滚并重合并重试，防止被旧合并快照覆盖。
 - **双端最佳字体与紧凑整数排版（v0.6.1）**：
   - 遵循「展现即最佳」原则，针对系统渲染引擎差异采用双端各自最优方案：macOS 原生 `SF Pro Text` + `PingFang SC` + `SF Mono`；Windows 按需离线打包 `Inter Variable` + `Noto Sans SC Variable`（思源黑体可变版，彻底替代微软雅黑 `700` 粗黑断崖）+ `Cascadia Mono`。
   - 全站清零 `.5px` 非整数字号与中文负字距，启用 `font-synthesis-weight: none` 禁用伪粗体，周重点标题以 `14px / Medium 500` 清秀呈现，待办、备忘与时间胶囊层次分明。
