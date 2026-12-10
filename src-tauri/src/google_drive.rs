@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 use uuid::Uuid;
 
-use crate::core_schedule::SyncSnapshotV1;
+use crate::core_schedule::{format_reqwest_error, SyncSnapshotV1};
 
 const DEFAULT_DRIVE_API_BASE: &str = "https://www.googleapis.com";
 pub const SYNC_FILE_NAME: &str = "local-schedule-sync-v1.json";
@@ -94,7 +94,10 @@ impl DriveClient {
     }
 
     fn map_send_error(err: reqwest::Error) -> DriveError {
-        DriveError::Offline(format!("无法连接 Google Drive 服务: {}", err))
+        DriveError::Offline(format!(
+            "无法连接 Google Drive 服务: {}",
+            format_reqwest_error(&err)
+        ))
     }
 
     fn map_http_error(status: u16, body: &[u8], action: &str) -> DriveError {

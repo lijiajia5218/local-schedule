@@ -67,6 +67,35 @@ fn build_status_snapshot(state: &SyncStateRecord, live_state: Option<&str>) -> S
     }
 }
 
+fn resolve_login_error_status(err: &AuthError, has_bound: bool, prev_status: &str) -> String {
+    if !has_bound {
+        return "signed_out".to_string();
+    }
+    match err {
+        AuthError::InvalidGrant(_) => "auth_expired".to_string(),
+        AuthError::Offline(_) => "offline".to_string(),
+        AuthError::CancelledByUser(_) | AuthError::Timeout(_) => {
+            if matches!(
+                prev_status,
+                "synced" | "idle" | "offline" | "error" | "auth_expired"
+            ) {
+                prev_status.to_string()
+            } else {
+                "idle".to_string()
+            }
+        }
+        AuthError::MissingCredentials(_)
+        | AuthError::KeyringError(_)
+        | AuthError::ProtocolError(_) => {
+            if prev_status == "auth_expired" {
+                "auth_expired".to_string()
+            } else {
+                "error".to_string()
+            }
+        }
+    }
+}
+
 fn empty_remote_snapshot(device_id: &str, device_name: &str) -> SyncSnapshotV1 {
     SyncSnapshotV1 {
         format_version: 1,
@@ -183,14 +212,30 @@ impl SyncEngine {
                 let msg = err.to_string();
                 {
                     if let Ok(store) = self.store.lock() {
-                        let has_bound = store
+                        let (has_bound, prev_status, prev_error) = store
                             .get_sync_state()
-                            .ok()
-                            .and_then(|s| s.account_sub)
-                            .map(|sub| !sub.trim().is_empty())
-                            .unwrap_or(false);
-                        let fallback_status = if has_bound { "auth_expired" } else { "signed_out" };
-                        let _ = store.set_sync_status(fallback_status, Some(&msg));
+                            .map(|s| {
+                                let bound = s
+                                    .account_sub
+                                    .as_deref()
+                                    .map(|sub| !sub.trim().is_empty())
+                                    .unwrap_or(false);
+                                (bound, s.last_sync_status, s.last_sync_error)
+                            })
+                            .unwrap_or((false, "signed_out".to_string(), None));
+                        let fallback_status =
+                            resolve_login_error_status(&err, has_bound, &prev_status);
+                        let next_error = if matches!(err, AuthError::CancelledByUser(_))
+                            && prev_status == "auth_expired"
+                        {
+                            prev_error
+                                .as_deref()
+                                .or(Some(msg.as_str()))
+                                .map(str::to_string)
+                        } else {
+                            Some(msg.clone())
+                        };
+                        let _ = store.set_sync_status(&fallback_status, next_error.as_deref());
                     }
                 }
                 self.emit_status(app, None);
@@ -1180,5 +1225,67 @@ impl SyncEngine {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_login_error_status_does_not_misclassify_offline_or_cancel() {
+        let offline = AuthError::Offline("network down".to_string());
+        let cancel = AuthError::CancelledByUser("cancelled".to_string());
+        let timeout = AuthError::Timeout("timeout".to_string());
+        let invalid = AuthError::InvalidGrant("revoked".to_string());
+        let proto = AuthError::ProtocolError("bad response".to_string());
+
+        // Unbound account always remains signed_out
+        assert_eq!(
+            resolve_login_error_status(&offline, false, "signed_out"),
+            "signed_out"
+        );
+        assert_eq!(
+            resolve_login_error_status(&invalid, false, "signed_out"),
+            "signed_out"
+        );
+
+        // Bound account: network failure -> offline (even if previously auth_expired)
+        assert_eq!(
+            resolve_login_error_status(&offline, true, "auth_expired"),
+            "offline"
+        );
+        assert_eq!(
+            resolve_login_error_status(&offline, true, "synced"),
+            "offline"
+        );
+
+        // Bound account: cancel / timeout preserves prior state instead of forcing auth_expired
+        assert_eq!(
+            resolve_login_error_status(&cancel, true, "synced"),
+            "synced"
+        );
+        assert_eq!(
+            resolve_login_error_status(&timeout, true, "idle"),
+            "idle"
+        );
+        assert_eq!(
+            resolve_login_error_status(&cancel, true, "auth_expired"),
+            "auth_expired"
+        );
+
+        // Bound account: only InvalidGrant (or prior auth_expired + protocol error) stays auth_expired
+        assert_eq!(
+            resolve_login_error_status(&invalid, true, "synced"),
+            "auth_expired"
+        );
+        assert_eq!(
+            resolve_login_error_status(&proto, true, "synced"),
+            "error"
+        );
+        assert_eq!(
+            resolve_login_error_status(&proto, true, "auth_expired"),
+            "auth_expired"
+        );
     }
 }
