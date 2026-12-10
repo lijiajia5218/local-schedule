@@ -11,7 +11,7 @@ use crate::core_schedule::{
     FirstSyncProbeResult, FirstSyncStrategy, GoogleAccountProfile, SyncDataUpdatedEvent,
     SyncEntityCounts, SyncResultSummary, SyncSnapshotV1, SyncStateRecord, SyncStatusSnapshot,
 };
-use crate::data_store::DataStore;
+use crate::data_store::{ApplySyncedOutcome, DataStore};
 use crate::export_service::write_pre_sync_backup;
 use crate::google_auth::{AuthError, AuthManager};
 use crate::google_drive::{DriveClient, DriveError, DriveFileMeta};
@@ -532,167 +532,188 @@ impl SyncEngine {
         strategy: FirstSyncStrategy,
     ) -> Result<SyncResultSummary, String> {
         let dev_name = local_device_name();
-        let (state, local_snap, local_seq) = {
-            let store = self
-                .store
-                .lock()
-                .map_err(|_| "获取数据库锁失败".to_string())?;
-            let st = store.get_sync_state()?;
-            let (snap, seq) = store.export_sync_snapshot(&dev_name)?;
-            (st, snap, seq)
-        };
-        let account_sub = state
-            .account_sub
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "尚未登录 Google 账号".to_string())?;
 
         // Always create a safety backup before modifying local state on first sync
         self.create_pre_sync_backup()?;
 
-        let remote_opt = self
-            .resolve_primary_remote_file(app, Some(&account_sub))
-            .await?;
-        let now_str = Utc::now().to_rfc3339();
+        for attempt in 0..3 {
+            let (state, local_snap, local_seq) = {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| "获取数据库锁失败".to_string())?;
+                let st = store.get_sync_state()?;
+                let (snap, seq) = store.export_sync_snapshot(&dev_name)?;
+                (st, snap, seq)
+            };
+            let account_sub = state
+                .account_sub
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "尚未登录 Google 账号".to_string())?;
 
-        let (final_snap, applied_remote_count, changed_memos, pushed_remote, final_meta, replace_local) =
-            match strategy {
-                FirstSyncStrategy::PreferRemote => match remote_opt {
-                    Some((meta, remote_snap)) => {
-                        let applied = remote_snap.weekly_focus.len()
-                            + remote_snap.daily_task.len()
-                            + remote_snap.daily_memo.len();
-                        let memo_ids: Vec<String> = remote_snap
-                            .daily_memo
-                            .iter()
-                            .map(|m| m.id.clone())
-                            .collect();
-                        (remote_snap, applied, memo_ids, false, meta, true)
-                    }
-                    None => {
-                        let empty = empty_remote_snapshot(&state.device_id, &dev_name);
-                        let created = self
-                            .with_drive_auth(app, Some(&account_sub), |tok| {
-                                let drive = self.drive.clone();
-                                let snap = empty.clone();
-                                async move { drive.create_snapshot(&tok, &snap).await }
-                            })
-                            .await
-                            .map_err(|e| self.handle_drive_error(app, &e))?;
-                        (empty, 0, vec![], true, created, true)
-                    }
-                },
-                FirstSyncStrategy::PreferLocal => {
-                    let mut upload_snap = local_snap.clone();
-                    let base_rev = remote_opt.as_ref().map(|(_, s)| s.revision).unwrap_or(0);
-                    upload_snap.revision = base_rev.max(upload_snap.revision) + 1;
-                    upload_snap.exported_at = now_str.clone();
-                    let meta = match remote_opt {
-                        Some((existing_meta, _)) => {
-                            let fid = existing_meta.id;
-                            self.with_drive_auth(app, Some(&account_sub), |tok| {
-                                let drive = self.drive.clone();
-                                let fid = fid.clone();
-                                let snap = upload_snap.clone();
-                                async move { drive.update_snapshot(&tok, &fid, &snap).await }
-                            })
-                            .await
-                            .map_err(|e| self.handle_drive_error(app, &e))?
+            let remote_opt = self
+                .resolve_primary_remote_file(app, Some(&account_sub))
+                .await?;
+            let now_str = Utc::now().to_rfc3339();
+
+            let (final_snap, applied_remote_count, changed_memos, pushed_remote, final_meta, replace_local) =
+                match strategy {
+                    FirstSyncStrategy::PreferRemote => match remote_opt {
+                        Some((meta, remote_snap)) => {
+                            let applied = remote_snap.weekly_focus.len()
+                                + remote_snap.daily_task.len()
+                                + remote_snap.daily_memo.len();
+                            let memo_ids: Vec<String> = remote_snap
+                                .daily_memo
+                                .iter()
+                                .map(|m| m.id.clone())
+                                .collect();
+                            (remote_snap, applied, memo_ids, false, meta, true)
                         }
                         None => {
-                            self.with_drive_auth(app, Some(&account_sub), |tok| {
-                                let drive = self.drive.clone();
-                                let snap = upload_snap.clone();
-                                async move { drive.create_snapshot(&tok, &snap).await }
-                            })
-                            .await
-                            .map_err(|e| self.handle_drive_error(app, &e))?
-                        }
-                    };
-                    (upload_snap, 0, vec![], true, meta, false)
-                }
-                FirstSyncStrategy::Merge => match remote_opt {
-                    None => {
-                        let mut upload_snap = local_snap.clone();
-                        upload_snap.revision = upload_snap.revision.max(0) + 1;
-                        upload_snap.exported_at = now_str.clone();
-                        let created = self
-                            .with_drive_auth(app, Some(&account_sub), |tok| {
-                                let drive = self.drive.clone();
-                                let snap = upload_snap.clone();
-                                async move { drive.create_snapshot(&tok, &snap).await }
-                            })
-                            .await
-                            .map_err(|e| self.handle_drive_error(app, &e))?;
-                        (upload_snap, 0, vec![], true, created, false)
-                    }
-                    Some((meta, remote_snap)) => {
-                        let merged = merge_snapshots(&local_snap, &remote_snap, Utc::now());
-                        let (uploaded_meta, pushed) = if merged.need_push {
-                            let fid = meta.id.clone();
-                            let up = self
+                            let empty = empty_remote_snapshot(&state.device_id, &dev_name);
+                            let created = self
                                 .with_drive_auth(app, Some(&account_sub), |tok| {
                                     let drive = self.drive.clone();
-                                    let fid = fid.clone();
-                                    let snap = merged.snapshot.clone();
-                                    async move { drive.update_snapshot(&tok, &fid, &snap).await }
+                                    let snap = empty.clone();
+                                    async move { drive.create_snapshot(&tok, &snap).await }
                                 })
                                 .await
                                 .map_err(|e| self.handle_drive_error(app, &e))?;
-                            (up, true)
-                        } else {
-                            (meta, false)
+                            (empty, 0, vec![], true, created, true)
+                        }
+                    },
+                    FirstSyncStrategy::PreferLocal => {
+                        let mut upload_snap = local_snap.clone();
+                        let base_rev = remote_opt.as_ref().map(|(_, s)| s.revision).unwrap_or(0);
+                        upload_snap.revision = base_rev.max(upload_snap.revision) + 1;
+                        upload_snap.exported_at = now_str.clone();
+                        let meta = match remote_opt {
+                            Some((existing_meta, _)) => {
+                                let fid = existing_meta.id;
+                                self.with_drive_auth(app, Some(&account_sub), |tok| {
+                                    let drive = self.drive.clone();
+                                    let fid = fid.clone();
+                                    let snap = upload_snap.clone();
+                                    async move { drive.update_snapshot(&tok, &fid, &snap).await }
+                                })
+                                .await
+                                .map_err(|e| self.handle_drive_error(app, &e))?
+                            }
+                            None => {
+                                self.with_drive_auth(app, Some(&account_sub), |tok| {
+                                    let drive = self.drive.clone();
+                                    let snap = upload_snap.clone();
+                                    async move { drive.create_snapshot(&tok, &snap).await }
+                                })
+                                .await
+                                .map_err(|e| self.handle_drive_error(app, &e))?
+                            }
                         };
-                        (
-                            merged.snapshot,
-                            merged.applied_remote_count,
-                            merged.changed_memo_ids,
-                            pushed,
-                            uploaded_meta,
-                            merged.applied_remote_count > 0,
-                        )
+                        (upload_snap, 0, vec![], true, meta, false)
                     }
-                },
+                    FirstSyncStrategy::Merge => match remote_opt {
+                        None => {
+                            let mut upload_snap = local_snap.clone();
+                            upload_snap.revision = upload_snap.revision.max(0) + 1;
+                            upload_snap.exported_at = now_str.clone();
+                            let created = self
+                                .with_drive_auth(app, Some(&account_sub), |tok| {
+                                    let drive = self.drive.clone();
+                                    let snap = upload_snap.clone();
+                                    async move { drive.create_snapshot(&tok, &snap).await }
+                                })
+                                .await
+                                .map_err(|e| self.handle_drive_error(app, &e))?;
+                            (upload_snap, 0, vec![], true, created, false)
+                        }
+                        Some((meta, remote_snap)) => {
+                            let merged = merge_snapshots(&local_snap, &remote_snap, Utc::now());
+                            let (uploaded_meta, pushed) = if merged.need_push {
+                                let fid = meta.id.clone();
+                                let up = self
+                                    .with_drive_auth(app, Some(&account_sub), |tok| {
+                                        let drive = self.drive.clone();
+                                        let fid = fid.clone();
+                                        let snap = merged.snapshot.clone();
+                                        async move { drive.update_snapshot(&tok, &fid, &snap).await }
+                                    })
+                                    .await
+                                    .map_err(|e| self.handle_drive_error(app, &e))?;
+                                (up, true)
+                            } else {
+                                (meta, false)
+                            };
+                            (
+                                merged.snapshot,
+                                merged.applied_remote_count,
+                                merged.changed_memo_ids,
+                                pushed,
+                                uploaded_meta,
+                                merged.applied_remote_count > 0,
+                            )
+                        }
+                    },
+                };
+
+            let outcome = {
+                let mut store = self
+                    .store
+                    .lock()
+                    .map_err(|_| "获取数据库锁失败".to_string())?;
+                store.apply_synced_snapshot(
+                    &final_snap,
+                    &changed_memos,
+                    replace_local,
+                    Some(&final_meta.id),
+                    final_meta.md5_checksum.as_deref(),
+                    final_meta.modified_time.as_deref(),
+                    final_meta.version.as_deref(),
+                    final_snap.revision,
+                    local_seq,
+                    &now_str,
+                    Some(&account_sub),
+                )?
             };
 
-        {
-            let mut store = self
-                .store
-                .lock()
-                .map_err(|_| "获取数据库锁失败".to_string())?;
-            store.apply_synced_snapshot(
-                &final_snap,
-                &changed_memos,
-                replace_local,
-                Some(&final_meta.id),
-                final_meta.md5_checksum.as_deref(),
-                final_meta.modified_time.as_deref(),
-                final_meta.version.as_deref(),
-                final_snap.revision,
-                local_seq,
-                &now_str,
-                Some(&account_sub),
-            )?;
+            if outcome == ApplySyncedOutcome::StaleLocalSeq {
+                if matches!(strategy, FirstSyncStrategy::Merge) && attempt < 2 {
+                    continue;
+                }
+                if let Ok(store) = self.store.lock() {
+                    let _ = store.set_sync_status("idle", None);
+                }
+                let msg = match strategy {
+                    FirstSyncStrategy::PreferRemote => {
+                        "首次同步期间检测到新的本地修改，已保留本地数据，请重新确认同步策略"
+                    }
+                    _ => "本地数据在首次同步期间持续变更，已保留最新本地修改，请重试",
+                };
+                return Err(msg.to_string());
+            }
+
+            if replace_local {
+                let _ = app.emit(
+                    "sync-data-updated",
+                    &SyncDataUpdatedEvent {
+                        applied_remote_count,
+                        synced_at: now_str.clone(),
+                    },
+                );
+            }
+
+            self.failure_streak.store(0, Ordering::SeqCst);
+            return Ok(SyncResultSummary {
+                status: "synced".to_string(),
+                applied_remote_count,
+                pushed_remote,
+                revision: final_snap.revision,
+                synced_at: now_str,
+            });
         }
 
-        if replace_local {
-            let _ = app.emit(
-                "sync-data-updated",
-                &SyncDataUpdatedEvent {
-                    applied_remote_count,
-                    synced_at: now_str.clone(),
-                },
-            );
-        }
-
-        self.failure_streak.store(0, Ordering::SeqCst);
-        Ok(SyncResultSummary {
-            status: "synced".to_string(),
-            applied_remote_count,
-            pushed_remote,
-            revision: final_snap.revision,
-            synced_at: now_str,
-        })
+        Err("首次同步重试次数耗尽".to_string())
     }
 
     pub async fn sync_now(
@@ -838,6 +859,7 @@ impl SyncEngine {
         // Full sync with optimistic pre-upload metadata recheck loop (up to 3 attempts)
         let dev_name = local_device_name();
         let retry_delays = [1u64, 2, 4];
+        let mut pre_sync_backed_up = false;
 
         for attempt in 0..3 {
             let remote_opt = self
@@ -943,11 +965,12 @@ impl SyncEngine {
                         (baseline_meta, false)
                     };
 
-                    if merge_out.applied_remote_count > 0 {
+                    if merge_out.applied_remote_count > 0 && !pre_sync_backed_up {
                         self.create_pre_sync_backup()?;
+                        pre_sync_backed_up = true;
                     }
 
-                    {
+                    let outcome = {
                         let mut store = self
                             .store
                             .lock()
@@ -964,7 +987,20 @@ impl SyncEngine {
                             local_seq,
                             &now_str,
                             Some(&account_sub),
-                        )?;
+                        )?
+                    };
+
+                    if outcome == ApplySyncedOutcome::StaleLocalSeq {
+                        if attempt < 2 {
+                            continue;
+                        }
+                        if let Ok(store) = self.store.lock() {
+                            let _ = store.set_sync_status("idle", None);
+                        }
+                        return Err(
+                            "本地数据在同步期间持续变更，已保留最新本地修改，稍后将自动继续同步"
+                                .to_string(),
+                        );
                     }
 
                     if merge_out.applied_remote_count > 0 {

@@ -16,6 +16,12 @@ use crate::core_schedule::{
 const CURRENT_SCHEMA_VERSION: i64 = 4;
 const DEFAULT_REMINDER_LEAD_MINUTES: i64 = 10;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplySyncedOutcome {
+    Applied,
+    StaleLocalSeq,
+}
+
 pub struct DataStore {
     data_dir: PathBuf,
     conn: Connection,
@@ -1557,11 +1563,20 @@ impl DataStore {
         synced_seq: i64,
         synced_at: &str,
         confirm_account_sub: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<ApplySyncedOutcome, String> {
         let tx = self
             .conn
             .transaction()
             .map_err(|e| format!("开启同步写库事务失败: {}", e))?;
+
+        let current_local_seq: i64 = tx
+            .query_row("SELECT local_change_seq FROM sync_state WHERE id = 1", [], |r| r.get(0))
+            .map_err(|e| format!("读取本地变更序号失败: {}", e))?;
+
+        // Check before overwriting local tables so edits saved during sync network I/O are never clobbered.
+        if replace_business_data && current_local_seq != synced_seq {
+            return Ok(ApplySyncedOutcome::StaleLocalSeq);
+        }
 
         if replace_business_data {
             tx.execute("DELETE FROM weekly_focus", [])
@@ -1657,9 +1672,6 @@ impl DataStore {
             }
         }
 
-        let current_local_seq: i64 = tx
-            .query_row("SELECT local_change_seq FROM sync_state WHERE id = 1", [], |r| r.get(0))
-            .unwrap_or(synced_seq);
         let next_status = if current_local_seq > synced_seq {
             "idle"
         } else {
@@ -1694,7 +1706,7 @@ impl DataStore {
         .map_err(|e| format!("更新同步游标失败: {}", e))?;
 
         tx.commit().map_err(|e| format!("提交同步写库事务失败: {}", e))?;
-        Ok(())
+        Ok(ApplySyncedOutcome::Applied)
     }
 }
 
@@ -2288,6 +2300,151 @@ mod tests {
                 .len(),
             1
         );
+
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_apply_synced_snapshot_aborts_when_local_seq_advanced() {
+        let (mut store, dir) = temp_store("sync_stale_seq");
+        store
+            .set_account_bound(&GoogleAccountProfile {
+                sub: "sub-1".to_string(),
+                email: "a@example.com".to_string(),
+                name: "User A".to_string(),
+                avatar_url: None,
+            })
+            .unwrap();
+
+        let m1 = store
+            .upsert_memo(
+                None,
+                "2026-12-01".to_string(),
+                "初始备忘".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Sync snapshots local state at seq1, then network I/O happens while user saves m2 & edits m1.
+        let (mut stale_merged, seq1) = store.export_sync_snapshot("Mac").unwrap();
+        stale_merged.revision = 2;
+        stale_merged.daily_memo.push(DailyMemo {
+            id: "remote-memo".to_string(),
+            memo_date: "2026-12-01".to_string(),
+            content: "另一设备同步来的备忘".to_string(),
+            reminder_time: None,
+            sort_order: 1,
+            created_at: "2026-12-01T01:00:00Z".to_string(),
+            updated_at: "2026-12-01T01:00:00Z".to_string(),
+        });
+
+        let m2 = store
+            .upsert_memo(
+                None,
+                "2026-12-01".to_string(),
+                "同步期间刚保存的备忘".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_memo(
+                Some(m1.id.clone()),
+                "2026-12-01".to_string(),
+                "同步期间修改的初始备忘".to_string(),
+                None,
+                Some(m1.sort_order),
+            )
+            .unwrap();
+
+        let outcome = store
+            .apply_synced_snapshot(
+                &stale_merged,
+                &["remote-memo".to_string()],
+                true,
+                Some("file-1"),
+                Some("md5-1"),
+                Some("2026-12-01T02:00:00Z"),
+                Some("1"),
+                2,
+                seq1,
+                "2026-12-01T02:00:01Z",
+                Some("sub-1"),
+            )
+            .unwrap();
+        assert_eq!(outcome, ApplySyncedOutcome::StaleLocalSeq);
+
+        // Concurrent local edits must be completely preserved and sync cursor must not advance.
+        let day = store.get_day("2026-12-01").unwrap();
+        let contents: Vec<&str> = day.memos.iter().map(|m| m.content.as_str()).collect();
+        assert!(contents.contains(&"同步期间修改的初始备忘"));
+        assert!(contents.contains(&"同步期间刚保存的备忘"));
+        assert!(!contents.contains(&"另一设备同步来的备忘"));
+        let st_after_abort = store.get_sync_state().unwrap();
+        assert!(st_after_abort.local_change_seq > seq1);
+        assert_eq!(st_after_abort.last_synced_seq, 0);
+        assert_eq!(st_after_abort.remote_file_id, None);
+
+        // When replace_business_data is false, metadata still updates and status stays idle so new edits sync next.
+        let outcome_no_replace = store
+            .apply_synced_snapshot(
+                &stale_merged,
+                &[],
+                false,
+                Some("file-1"),
+                Some("md5-1"),
+                Some("2026-12-01T02:00:00Z"),
+                Some("1"),
+                2,
+                seq1,
+                "2026-12-01T02:00:01Z",
+                Some("sub-1"),
+            )
+            .unwrap();
+        assert_eq!(outcome_no_replace, ApplySyncedOutcome::Applied);
+        let st_no_replace = store.get_sync_state().unwrap();
+        assert_eq!(st_no_replace.last_sync_status, "idle");
+        assert_eq!(st_no_replace.last_synced_seq, seq1);
+        assert!(store
+            .get_day("2026-12-01")
+            .unwrap()
+            .memos
+            .iter()
+            .any(|m| m.id == m2.id));
+
+        // Retry with fresh local_seq applies cleanly when no concurrent edits occur.
+        let (mut fresh_merged, seq2) = store.export_sync_snapshot("Mac").unwrap();
+        fresh_merged.revision = 3;
+        fresh_merged.daily_memo.push(DailyMemo {
+            id: "remote-memo".to_string(),
+            memo_date: "2026-12-01".to_string(),
+            content: "另一设备同步来的备忘".to_string(),
+            reminder_time: None,
+            sort_order: 2,
+            created_at: "2026-12-01T01:00:00Z".to_string(),
+            updated_at: "2026-12-01T01:00:00Z".to_string(),
+        });
+        let outcome_retry = store
+            .apply_synced_snapshot(
+                &fresh_merged,
+                &["remote-memo".to_string()],
+                true,
+                Some("file-1"),
+                Some("md5-2"),
+                Some("2026-12-01T02:01:00Z"),
+                Some("2"),
+                3,
+                seq2,
+                "2026-12-01T02:01:01Z",
+                Some("sub-1"),
+            )
+            .unwrap();
+        assert_eq!(outcome_retry, ApplySyncedOutcome::Applied);
+        let final_day = store.get_day("2026-12-01").unwrap();
+        assert_eq!(final_day.memos.len(), 3);
+        assert_eq!(store.get_sync_state().unwrap().last_sync_status, "synced");
 
         drop(store);
         let _ = fs::remove_dir_all(dir);
