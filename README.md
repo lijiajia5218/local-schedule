@@ -2,8 +2,11 @@
 
 轻量级本地日程管理桌面客户端（支持 **macOS + Windows**），基于 **Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite (`rusqlite`)** 构建。坚持 Local-First 本地优先存储，同时支持可选的 Google 账号登录与个人 Google Drive 云盘自动同步。
 
-## 核心特性（v0.6.2）
+## 核心特性（v0.6.3）
 
+- **Google OAuth 登录稳定性与状态判定修复（v0.6.3）**：
+  - 换取令牌后优先从随响应返回的 `id_token` 解析账号信息并落盘 `refresh_token`，避免 `openidconnect.googleapis.com/v1/userinfo` 网络异常直接阻断登录或重登。
+  - 修复登录/重登遇到网络异常或取消时被误判为「授权已过期（`auth_expired`）」的问题，并展开 `reqwest` 底层网络错误链以明确诊断连接根因。
 - **macOS 安装包裁剪与跨端同步防覆盖修复（v0.6.2）**：
   - 构建期在 macOS 目标下自动排除 Windows 专用离线字体分片（`@fontsource-variable/*`），macOS 客户端零额外字体包体；Windows 端保持离线可变字体完整打包。
   - 跨设备同步写入本地前在数据库事务内校验 `local_change_seq` 乐观锁，若同步网络请求期间有新保存的备忘或日程则回滚并重合并重试，防止被旧合并快照覆盖。

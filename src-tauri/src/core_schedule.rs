@@ -442,6 +442,20 @@ pub fn week_end_of(week_start_str: &str) -> Result<String, String> {
     Ok(sunday.format("%Y-%m-%d").to_string())
 }
 
+/// Formats a `reqwest::Error` with its full `std::error::Error::source` chain for clear network diagnostics.
+pub(crate) fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

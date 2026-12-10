@@ -15,7 +15,7 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 use url::{form_urlencoded, Url};
 use uuid::Uuid;
 
-use crate::core_schedule::GoogleAccountProfile;
+use crate::core_schedule::{format_reqwest_error, GoogleAccountProfile};
 
 const DEFAULT_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
@@ -459,6 +459,7 @@ struct TokenResponse {
     access_token: String,
     expires_in: Option<u64>,
     refresh_token: Option<String>,
+    id_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -473,6 +474,32 @@ struct UserInfoResponse {
     email: Option<String>,
     name: Option<String>,
     picture: Option<String>,
+}
+
+fn parse_profile_from_id_token(id_token: &str) -> Option<GoogleAccountProfile> {
+    let mut parts = id_token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?.trim().trim_end_matches('=');
+    let _sig = parts.next()?;
+    if parts.next().is_some() || payload_b64.is_empty() {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let info: UserInfoResponse = serde_json::from_slice(&decoded).ok()?;
+    if info.sub.trim().is_empty() {
+        return None;
+    }
+    let email = info.email.unwrap_or_default();
+    let name = info
+        .name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| email.clone());
+    Some(GoogleAccountProfile {
+        sub: info.sub,
+        email,
+        name,
+        avatar_url: info.picture,
+    })
 }
 
 pub struct AuthManager {
@@ -611,7 +638,20 @@ impl AuthManager {
         let tokens = self
             .exchange_code(&cfg, &code, &redirect_uri, &verifier)
             .await?;
-        let profile = self.fetch_userinfo(&tokens.access_token).await?;
+        let id_token_profile = tokens
+            .id_token
+            .as_deref()
+            .and_then(parse_profile_from_id_token);
+        let profile = match id_token_profile {
+            Some(p) if !p.email.trim().is_empty() => p,
+            fallback => match self.fetch_userinfo(&tokens.access_token).await {
+                Ok(p) => p,
+                Err(err) => match fallback {
+                    Some(p) => p,
+                    None => return Err(err),
+                },
+            },
+        };
 
         let refresh_token = tokens.refresh_token.ok_or_else(|| {
             AuthError::ProtocolError(
@@ -659,13 +699,13 @@ impl AuthManager {
             .body(body)
             .send()
             .await
-            .map_err(|e| AuthError::Offline(format!("连接 Google 令牌服务失败: {}", e)))?;
+            .map_err(|e| AuthError::Offline(format!("连接 Google 令牌服务失败: {}", format_reqwest_error(&e))))?;
 
         let status = resp.status();
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| AuthError::Offline(format!("读取 Google 令牌响应失败: {}", e)))?;
+            .map_err(|e| AuthError::Offline(format!("读取 Google 令牌响应失败: {}", format_reqwest_error(&e))))?;
 
         if !status.is_success() {
             let err_body: Option<OAuthErrorBody> = serde_json::from_slice(&bytes).ok();
@@ -690,13 +730,13 @@ impl AuthManager {
             .bearer_auth(access_token)
             .send()
             .await
-            .map_err(|e| AuthError::Offline(format!("获取 Google 账号信息失败: {}", e)))?;
+            .map_err(|e| AuthError::Offline(format!("获取 Google 账号信息失败: {}", format_reqwest_error(&e))))?;
 
         let status = resp.status();
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| AuthError::Offline(format!("读取 Google 账号信息失败: {}", e)))?;
+            .map_err(|e| AuthError::Offline(format!("读取 Google 账号信息失败: {}", format_reqwest_error(&e))))?;
 
         if !status.is_success() {
             return Err(AuthError::ProtocolError(format!(
@@ -781,13 +821,13 @@ impl AuthManager {
             .body(body)
             .send()
             .await
-            .map_err(|e| AuthError::Offline(format!("刷新 Google 登录令牌失败（网络异常）: {}", e)))?;
+            .map_err(|e| AuthError::Offline(format!("刷新 Google 登录令牌失败（网络异常）: {}", format_reqwest_error(&e))))?;
 
         let status = resp.status();
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| AuthError::Offline(format!("读取刷新令牌响应失败: {}", e)))?;
+            .map_err(|e| AuthError::Offline(format!("读取刷新令牌响应失败: {}", format_reqwest_error(&e))))?;
 
         if !status.is_success() {
             let err_body: Option<OAuthErrorBody> = serde_json::from_slice(&bytes).ok();
@@ -1078,6 +1118,102 @@ mod tests {
         let refresh_res = auth.get_valid_access_token(Some("google-sub-1"), true).await;
         assert!(matches!(refresh_res, Err(AuthError::InvalidGrant(_))));
         assert!(cred_store.load().unwrap().is_none());
+
+        let _ = server_task.await;
+    }
+
+    #[test]
+    fn test_parse_profile_from_id_token_variants() {
+        let payload = URL_SAFE_NO_PAD.encode(
+            r#"{"sub":"sub-123","email":"user@example.com","picture":"https://example.com/a.png"}"#,
+        );
+        let jwt = format!("eyJhbGciOiJSUzI1NiJ9.{}.sig", payload);
+        let profile = parse_profile_from_id_token(&jwt).unwrap();
+        assert_eq!(profile.sub, "sub-123");
+        assert_eq!(profile.email, "user@example.com");
+        assert_eq!(profile.name, "user@example.com");
+        assert_eq!(
+            profile.avatar_url.as_deref(),
+            Some("https://example.com/a.png")
+        );
+
+        assert!(parse_profile_from_id_token("not-a-jwt").is_none());
+        let empty_sub = URL_SAFE_NO_PAD.encode(r#"{"sub":"  ","email":"a@b.com"}"#);
+        assert!(parse_profile_from_id_token(&format!("a.{}.c", empty_sub)).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_login_succeeds_from_id_token_when_userinfo_unreachable() {
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let base = format!("http://{}", mock_addr);
+
+        let payload = URL_SAFE_NO_PAD.encode(
+            r#"{"sub":"sub-idtok","email":"idtok@example.com","name":"ID Token User"}"#,
+        );
+        let id_token = format!("hdr.{}.sig", payload);
+        let token_body = serde_json::json!({
+            "access_token": "acc-idtok",
+            "expires_in": 3600,
+            "refresh_token": "ref-idtok",
+            "id_token": id_token,
+        })
+        .to_string();
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = mock_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    token_body.len(),
+                    token_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cred_store = Arc::new(MemoryCredStore::new());
+        let auth = AuthManager::new_for_test(
+            AuthEndpoints {
+                auth_url: format!("{}/auth", base),
+                token_url: format!("{}/token", base),
+                // Closed port simulates unreachable openidconnect.googleapis.com
+                userinfo_url: "http://127.0.0.1:1/userinfo".to_string(),
+                revoke_url: format!("{}/revoke", base),
+            },
+            cred_store.clone(),
+            OAuthClientConfig {
+                client_id: "cid".to_string(),
+                client_secret: "csec".to_string(),
+            },
+        );
+
+        let profile = auth
+            .start_login_with_timeout(
+                |auth_url| {
+                    let parsed = Url::parse(auth_url).unwrap();
+                    let pairs: HashMap<String, String> = parsed
+                        .query_pairs()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect();
+                    let redirect = pairs.get("redirect_uri").unwrap().clone();
+                    let state = pairs.get("state").unwrap().clone();
+                    tokio::spawn(async move {
+                        let cb_url = format!("{}?code=mock-code&state={}", redirect, state);
+                        let _ = reqwest::get(cb_url).await;
+                    });
+                    Ok(())
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(profile.sub, "sub-idtok");
+        assert_eq!(profile.email, "idtok@example.com");
+        assert_eq!(profile.name, "ID Token User");
+        assert_eq!(cred_store.load().unwrap().unwrap().refresh_token, "ref-idtok");
 
         let _ = server_task.await;
     }
