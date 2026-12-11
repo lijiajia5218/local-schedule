@@ -3,7 +3,7 @@ import {
   buildCanonicalAssetUrl,
   buildUpdaterManifest,
   parseArgs,
-} from '../../../scripts/generate-latest-json.mjs';
+} from '../updaterManifest.js';
 
 describe('generate-latest-json helpers', () => {
   it('parses --tag and optional --release-id arguments', () => {
