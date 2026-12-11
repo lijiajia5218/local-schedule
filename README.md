@@ -2,8 +2,12 @@
 
 轻量级本地日程管理桌面客户端（支持 **macOS + Windows**），基于 **Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite (`rusqlite`)** 构建。坚持 Local-First 本地优先存储，同时支持可选的 Google 账号登录与个人 Google Drive 云盘自动同步。
 
-## 核心特性（v0.6.3）
+## 核心特性（v0.6.4）
 
+- **自动更新发布原子化与客户端错误诊断修复（v0.6.4）**：
+  - 修复 GitHub Actions 发版流水线（`.github/workflows/release.yml`）因 `releaseDraft: false` 导致单端先行曝光且缺少 `latest.json` 时阻断全部旧版本更新的问题：改为先创建 Draft Release 汇聚双端产物，再生成并上传 `latest.json`，最后原子切换为正式版。
+  - 更新清单生成器（`scripts/generate-latest-json.mjs`）改用 Release ID 与资产 API 拉取 `.sig` 并生成规范 Tag 下载 URL，彻底规避 Draft 阶段的 `untagged-*` 链接问题。
+  - 修复前端更新器（`src/stores/updaterStore.ts`）对 Tauri 字符串异常的吞错问题，准确区分并展示远端清单不可用（404）、签名校验失败与网络超时原因。
 - **Google OAuth 登录稳定性与状态判定修复（v0.6.3）**：
   - 换取令牌后优先从随响应返回的 `id_token` 解析账号信息并落盘 `refresh_token`，避免 `openidconnect.googleapis.com/v1/userinfo` 网络异常直接阻断登录或重登。
   - 修复登录/重登遇到网络异常或取消时被误判为「授权已过期（`auth_expired`）」的问题，并展开 `reqwest` 底层网络错误链以明确诊断连接根因。

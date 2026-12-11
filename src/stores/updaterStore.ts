@@ -12,8 +12,46 @@ export type UpdaterStatus =
   | 'error'
   | 'unsupported';
 
+function extractErrorText(err: unknown): string {
+  if (err instanceof Error) return err.message.trim();
+  if (typeof err === 'string') return err.trim();
+  if (err && typeof err === 'object') {
+    const record = err as Record<string, unknown>;
+    for (const key of ['message', 'error', 'reason']) {
+      const value = record[key];
+      if (typeof value === 'string' && value.trim()) {
+        return value.trim();
+      }
+    }
+  }
+  return '';
+}
+
+export function formatUpdaterError(err: unknown, phase: 'check' | 'download' = 'check'): string {
+  const raw = extractErrorText(err);
+  if (!raw) {
+    return phase === 'check'
+      ? '检查更新失败，请检查网络或稍后重试'
+      : '下载或安装更新失败，请稍后重试';
+  }
+  if (/404|not found|valid release json|invalid.*json|deserialize/i.test(raw)) {
+    return phase === 'check'
+      ? `检查更新失败：远端更新清单暂不可用（${raw}）`
+      : `下载更新失败：安装包资源暂不可用（${raw}）`;
+  }
+  if (/signature|pubkey|minisign|verify/i.test(raw)) {
+    return `更新包签名校验失败（${raw}）`;
+  }
+  if (/timed out|timeout/i.test(raw)) {
+    return phase === 'check'
+      ? `检查更新超时，请检查网络或代理后重试（${raw}）`
+      : `下载更新超时，请检查网络或代理后重试（${raw}）`;
+  }
+  return phase === 'check' ? `检查更新失败：${raw}` : `下载或安装更新失败：${raw}`;
+}
+
 export const useUpdaterStore = defineStore('updater', () => {
-  const currentVersion = ref('0.6.3');
+  const currentVersion = ref('0.6.4');
   const status = ref<UpdaterStatus>('idle');
   const availableVersion = ref<string | null>(null);
   const releaseNotes = ref('');
@@ -79,7 +117,7 @@ export const useUpdaterStore = defineStore('updater', () => {
         return;
       }
       status.value = 'error';
-      errorMessage.value = err instanceof Error ? err.message : '检查更新失败，请检查网络后重试';
+      errorMessage.value = formatUpdaterError(err, 'check');
     }
   }
 
@@ -114,7 +152,7 @@ export const useUpdaterStore = defineStore('updater', () => {
     } catch (err) {
       status.value = 'error';
       downloadProgress.value = null;
-      errorMessage.value = err instanceof Error ? err.message : '下载或安装更新失败';
+      errorMessage.value = formatUpdaterError(err, 'download');
     }
   }
 

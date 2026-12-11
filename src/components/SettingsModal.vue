@@ -883,6 +883,7 @@ function jumpToExport(): void {
 
 .update-status.err {
   color: var(--danger);
+  overflow-wrap: anywhere;
 }
 
 .update-available-box {

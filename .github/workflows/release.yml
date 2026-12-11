@@ -10,7 +10,56 @@ permissions:
   contents: write
 
 jobs:
+  create-draft:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.ensure_draft.outputs.release_id }}
+      tag_name: ${{ steps.ensure_draft.outputs.tag_name }}
+      version: ${{ steps.ensure_draft.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Create or reuse draft release
+        id: ensure_draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v${VERSION}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${TAG}" >&2
+            exit 1
+          fi
+
+          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)
+          if [ -z "$RELEASE_ID" ]; then
+            RELEASE_ID=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="$TAG" \
+              -f target_commitish="${GITHUB_SHA}" \
+              -f name="本地日程 ${TAG}" \
+              -f body="请查看更新内容；已安装桌面端的用户可在「设置 → 软件版本与更新」中一键更新。" \
+              -F draft=true \
+              -F prerelease=false \
+              --jq '.id')
+          fi
+
+          if [ -z "$RELEASE_ID" ]; then
+            echo "Failed to resolve draft release id for ${TAG}" >&2
+            exit 1
+          fi
+
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
   publish-tauri:
+    needs: create-draft
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +95,7 @@ jobs:
           npm run typecheck
           npm test
 
-      - name: Build and publish Tauri release
+      - name: Build and upload Tauri artifacts to draft release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -54,16 +103,14 @@ jobs:
           GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
           GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
         with:
-          tagName: v__VERSION__
-          releaseName: '本地日程 v__VERSION__'
-          releaseBody: '请查看更新内容；已安装桌面端的用户可在「设置 → 软件版本与更新」中一键更新。'
-          releaseDraft: false
+          releaseId: ${{ needs.create-draft.outputs.release_id }}
+          releaseDraft: true
           prerelease: false
           includeUpdaterJson: false
           args: ${{ matrix.args }}
 
   publish-updater-manifest:
-    needs: publish-tauri
+    needs: [create-draft, publish-tauri]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -74,11 +121,39 @@ jobs:
         with:
           node-version: 22
 
-      - name: Generate and upload latest.json
+      - name: Generate, upload latest.json, and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION=$(node -p "require('./package.json').version")
-          TAG="v${VERSION}"
-          node scripts/generate-latest-json.mjs --tag "$TAG" --out latest.json
-          gh release upload "$TAG" latest.json --clobber
+          TAG="${{ needs.create-draft.outputs.tag_name }}"
+          RELEASE_ID="${{ needs.create-draft.outputs.release_id }}"
+          EXPECTED_VERSION="${{ needs.create-draft.outputs.version }}"
+
+          node scripts/generate-latest-json.mjs \
+            --tag "$TAG" \
+            --release-id "$RELEASE_ID" \
+            --out latest.json
+
+          EXISTING_ASSET_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --jq '.[] | select(.name == "latest.json") | .id' | head -n 1 || true)
+          if [ -n "$EXISTING_ASSET_ID" ]; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${EXISTING_ASSET_ID}"
+          fi
+
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            --data-binary @latest.json \
+            "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=latest.json"
+
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -F prerelease=false \
+            -f make_latest=true
+
+          sleep 3
+          LIVE_VERSION=$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json" | node -e "const fs=require('fs'); const j=JSON.parse(fs.readFileSync(0,'utf8')); process.stdout.write(j.version || '');")
+          if [ "$LIVE_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "Live latest.json version mismatch: expected ${EXPECTED_VERSION}, got ${LIVE_VERSION}" >&2
+            exit 1
+          fi
