@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = {
     tag: '',
+    releaseId: '',
     repo: process.env.GITHUB_REPOSITORY || 'lijiajia5218/local-schedule',
     out: 'latest.json',
   };
@@ -15,6 +16,9 @@ function parseArgs(argv) {
     const next = argv[i + 1];
     if (key === '--tag' && next) {
       args.tag = next;
+      i += 1;
+    } else if (key === '--release-id' && next) {
+      args.releaseId = next;
       i += 1;
     } else if (key === '--repo' && next) {
       args.repo = next;
@@ -25,17 +29,25 @@ function parseArgs(argv) {
     }
   }
   if (!args.tag) {
-    throw new Error('Missing required --tag argument (e.g. --tag v0.3.0)');
+    throw new Error('Missing required --tag argument (e.g. --tag v0.6.4)');
   }
   return args;
 }
 
-function ghJson(ghArgs) {
-  const stdout = execFileSync('gh', ghArgs, { encoding: 'utf8' });
+function ghApiJson(endpoint) {
+  const stdout = execFileSync('gh', ['api', endpoint], { encoding: 'utf8' });
   return JSON.parse(stdout);
 }
 
-function findAsset(assets, suffix) {
+function downloadAssetText(repo, assetId) {
+  return execFileSync(
+    'gh',
+    ['api', '-H', 'Accept: application/octet-stream', `repos/${repo}/releases/assets/${assetId}`],
+    { encoding: 'utf8' }
+  ).trim();
+}
+
+export function findAsset(assets, suffix) {
   const match = assets.find((asset) => asset.name.endsWith(suffix));
   if (!match) {
     const available = assets.map((a) => a.name).join(', ');
@@ -44,73 +56,78 @@ function findAsset(assets, suffix) {
   return match;
 }
 
-function main() {
-  const { tag, repo, out } = parseArgs(process.argv.slice(2));
-  const release = ghJson([
-    'release',
-    'view',
-    tag,
-    '--repo',
-    repo,
-    '--json',
-    'tagName,body,publishedAt,assets',
-  ]);
-
-  const assets = Array.isArray(release.assets) ? release.assets : [];
-  const macBundle = findAsset(assets, '_aarch64.app.tar.gz');
-  const macSigAsset = findAsset(assets, '_aarch64.app.tar.gz.sig');
-  const winBundle = findAsset(assets, '_x64-setup.exe');
-  const winSigAsset = findAsset(assets, '_x64-setup.exe.sig');
-
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-schedule-sig-'));
-  try {
-    execFileSync(
-      'gh',
-      [
-        'release',
-        'download',
-        tag,
-        '--repo',
-        repo,
-        '--pattern',
-        '*.sig',
-        '--dir',
-        tmpDir,
-        '--clobber',
-      ],
-      { stdio: 'inherit' }
-    );
-
-    const macSig = fs.readFileSync(path.join(tmpDir, macSigAsset.name), 'utf8').trim();
-    const winSig = fs.readFileSync(path.join(tmpDir, winSigAsset.name), 'utf8').trim();
-
-    if (!macSig || !winSig) {
-      throw new Error('Downloaded .sig file is empty');
-    }
-
-    const version = (release.tagName || tag).replace(/^v/, '');
-    const manifest = {
-      version,
-      notes: release.body || '',
-      pub_date: release.publishedAt || new Date().toISOString(),
-      platforms: {
-        'darwin-aarch64': {
-          signature: macSig,
-          url: macBundle.url,
-        },
-        'windows-x86_64': {
-          signature: winSig,
-          url: winBundle.url,
-        },
-      },
-    };
-
-    fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
-    fs.writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-    console.log(`Generated ${out} for ${tag} (${Object.keys(manifest.platforms).join(', ')})`);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+export function buildCanonicalAssetUrl(repo, tag, assetName) {
+  return `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`;
 }
 
-main();
+export function buildUpdaterManifest({ repo, tag, release, macSig, winSig }) {
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const macBundle = findAsset(assets, '_aarch64.app.tar.gz');
+  const winBundle = findAsset(assets, '_x64-setup.exe');
+
+  const trimmedMacSig = (macSig || '').trim();
+  const trimmedWinSig = (winSig || '').trim();
+  if (!trimmedMacSig || !trimmedWinSig) {
+    throw new Error('Downloaded .sig file is empty');
+  }
+
+  const resolvedTag = release.tag_name || release.tagName || tag;
+  const version = resolvedTag.replace(/^v/, '');
+  const pubDate = release.published_at || release.publishedAt || new Date().toISOString();
+
+  return {
+    version,
+    notes: release.body || '',
+    pub_date: pubDate,
+    platforms: {
+      'darwin-aarch64': {
+        signature: trimmedMacSig,
+        url: buildCanonicalAssetUrl(repo, resolvedTag, macBundle.name),
+      },
+      'windows-x86_64': {
+        signature: trimmedWinSig,
+        url: buildCanonicalAssetUrl(repo, resolvedTag, winBundle.name),
+      },
+    },
+  };
+}
+
+function fetchRelease(repo, tag, releaseId) {
+  if (releaseId) {
+    return ghApiJson(`repos/${repo}/releases/${releaseId}`);
+  }
+  const releases = ghApiJson(`repos/${repo}/releases?per_page=30`);
+  const found = Array.isArray(releases) ? releases.find((r) => r.tag_name === tag) : null;
+  if (!found) {
+    throw new Error(`Release not found for tag "${tag}" in ${repo}`);
+  }
+  return found;
+}
+
+export function main() {
+  const { tag, releaseId, repo, out } = parseArgs(process.argv.slice(2));
+  const release = fetchRelease(repo, tag, releaseId);
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+
+  const macSigAsset = findAsset(assets, '_aarch64.app.tar.gz.sig');
+  const winSigAsset = findAsset(assets, '_x64-setup.exe.sig');
+
+  const macSig = downloadAssetText(repo, macSigAsset.id);
+  const winSig = downloadAssetText(repo, winSigAsset.id);
+
+  const manifest = buildUpdaterManifest({
+    repo,
+    tag,
+    release,
+    macSig,
+    winSig,
+  });
+
+  fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+  fs.writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  console.log(`Generated ${out} for ${tag} (${Object.keys(manifest.platforms).join(', ')})`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}
