@@ -3,7 +3,7 @@
 > **迭代/修复编号**：`fix-0.6.4`（目标发版：`v0.6.4`）
 > **开发分支**：`fix/v0.6.4-updater`（基于 `main` `3e6d81a` / `v0.6.3` 基线）
 > **适用范围**：GitHub Actions 自动发布流水线 + 跨端桌面客户端（macOS + Windows，Tauri 2 + Vue 3 + TypeScript）
-> **文档状态**：Implemented（已完成修复与本地自动化验证）
+> **文档状态**：Released & Verified（已完成 `v0.6.4` 发布与线上更新端点验证）
 
 ---
 
@@ -102,6 +102,11 @@ errorMessage.value = err instanceof Error ? err.message : '检查更新失败，
    - `npm run build` 通过。
 2. **Rust 后端说明**：
    - 本次未修改 `.rs` 业务逻辑文件（仅升级 `Cargo.toml` / `Cargo.lock` 版本号至 `0.6.4`）；当前本地 Windows 环境未安装 MSVC `link.exe`，故本地未执行 `cargo test`，由 GitHub Actions `windows-latest` 与 `macos-latest` 发版构建验证。
-3. **线上发布端到端验证（`v0.6.4`）**：
-   - 合并至 `main` 并推送标签 `v0.6.4` 触发 `Release Desktop App` 工作流。
-   - 目标：`create-draft`、`publish-tauri (macos-latest / windows-latest)`、`publish-updater-manifest` 全部成功，且 `https://github.com/lijiajia5218/local-schedule/releases/latest/download/latest.json` 返回 `HTTP 200`（`version: "0.6.4"`）。
+3. **线上发布端到端验证（`v0.6.4` 已完成）**：
+   - 已合并至 `main`（`2e7f5ff`）并推送标签 `v0.6.4`，GitHub Actions Run `48725339810` 全部成功：
+     - `create-draft`：7s 通过
+     - `publish-tauri (macos-latest, --bundles app,dmg)`：7m17s 通过
+     - `publish-tauri (windows-latest, --bundles nsis)`：10m32s 通过
+     - `publish-updater-manifest`：15s 通过（上传 `latest.json` 后原子取消 Draft 并设为 Latest）
+   - 实测 `https://github.com/lijiajia5218/local-schedule/releases/latest/download/latest.json` 重定向至 `v0.6.4/latest.json` 并返回 `HTTP 200 OK`，`version` 为 `"0.6.4"`，`darwin-aarch64` 与 `windows-x86_64` 签名与下载地址均有效。
+   - 升级后如遇云盘同步提示 `HTTP 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT`，属 Google OAuth 细粒度授权页面未勾选 `drive.appdata` 云盘权限所致，退出重登并勾选该权限即可。
