@@ -78,7 +78,7 @@ errorMessage.value = err instanceof Error ? err.message : '检查更新失败，
 - **发布流水线与脚本**：
   - `.github/workflows/release.yml`
   - `scripts/generate-latest-json.mjs`
-  - `scripts/generate-latest-json.d.mts`
+  - `src/core/updaterManifest.js`、`src/core/updaterManifest.d.ts`
 - **前端更新状态与弹窗样式**：
   - `src/stores/updaterStore.ts`
   - `src/components/SettingsModal.vue`
