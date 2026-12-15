@@ -33,6 +33,7 @@ export interface SyncEntityCounts {
   weeklyFocus: number;
   dailyTask: number;
   dailyMemo: number;
+  persistentGoal?: number;
 }
 
 export interface FirstSyncProbeResult {

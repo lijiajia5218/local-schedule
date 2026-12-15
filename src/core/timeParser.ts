@@ -208,7 +208,7 @@ export function parseMemoLine(raw: string): ParseMemoResult {
   if (!withoutPrefix) {
     return {
       ok: false,
-      error: '备忘内容不能为空，格式：· 备忘内容（或 - 备忘内容）',
+      error: '备忘内容不能为空，格式：- 备忘内容',
       raw,
     };
   }
@@ -328,7 +328,7 @@ export function classifyQuickLine(raw: string): QuickLineResult {
 
   return {
     kind: 'invalid',
-    error: '不支持纯文本，请用「【】9-10｜任务」记待办，或「· 内容」记备忘',
+    error: '不支持纯文本，请用「【】9-10｜任务」记待办，或「- 内容」记备忘',
     raw,
   };
 }
@@ -425,7 +425,7 @@ export function formatDailyTaskLine(
 export function formatDailyMemoLine(
   memo: Pick<DailyMemo, 'content'> & { reminderTime?: string | null }
 ): string {
-  return memo.reminderTime ? `· ${memo.content} @${memo.reminderTime}` : `· ${memo.content}`;
+  return memo.reminderTime ? `- ${memo.content} @${memo.reminderTime}` : `- ${memo.content}`;
 }
 
 export function formatCompactRange(startTime: string, endTime: string): string {

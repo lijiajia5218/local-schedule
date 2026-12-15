@@ -182,19 +182,19 @@ describe('classifyQuickLine', () => {
 
   it('skips saving unchanged memo edits so legacy @time text is not activated', () => {
     const legacyLine = formatDailyMemoLine({ content: '开会@9:00', reminderTime: null });
-    expect(legacyLine).toBe('· 开会@9:00');
-    expect(resolveEditedMemo('· 开会@9:00', legacyLine)).toEqual({ action: 'unchanged' });
-    expect(resolveEditedMemo(' · 开会@9:00 ', legacyLine)).toEqual({ action: 'unchanged' });
+    expect(legacyLine).toBe('- 开会@9:00');
+    expect(resolveEditedMemo('- 开会@9:00', legacyLine)).toEqual({ action: 'unchanged' });
+    expect(resolveEditedMemo(' - 开会@9:00 ', legacyLine)).toEqual({ action: 'unchanged' });
 
     // Only when user modifies text does it parse & activate reminder
-    expect(resolveEditedMemo('· 开会 @9:00', legacyLine)).toEqual({
+    expect(resolveEditedMemo('- 开会 @9:00', legacyLine)).toEqual({
       action: 'save',
       content: '开会',
       reminderTime: '09:00',
     });
     expect(resolveEditedMemo('· ', legacyLine)).toEqual({ action: 'blank' });
     expect(resolveEditedMemo('- ', legacyLine)).toEqual({ action: 'blank' });
-    expect(resolveEditedMemo('· 开会 @25:00', legacyLine).action).toBe('error');
+    expect(resolveEditedMemo('- 开会 @25:00', legacyLine).action).toBe('error');
   });
 
   it('supports · and • memo prefixes and converts leading - space into · space', () => {
@@ -310,10 +310,10 @@ describe('isBlankOrBarePrefix & daily formatters', () => {
     ).toBe('【x】14:00-15:00｜周会');
 
     expect(formatDailyMemoLine({ content: '记得带会议纪要', reminderTime: null })).toBe(
-      '· 记得带会议纪要'
+      '- 记得带会议纪要'
     );
     expect(formatDailyMemoLine({ content: '开会', reminderTime: '09:00' })).toBe(
-      '· 开会 @09:00'
+      '- 开会 @09:00'
     );
   });
 });

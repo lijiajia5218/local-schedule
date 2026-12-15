@@ -75,6 +75,7 @@ async function choose(strategy: FirstSyncStrategy): Promise<void> {
               <div>周重点：<strong>{{ probe.localCounts.weeklyFocus }}</strong></div>
               <div>日待办：<strong>{{ probe.localCounts.dailyTask }}</strong></div>
               <div>日备忘：<strong>{{ probe.localCounts.dailyMemo }}</strong></div>
+              <div>跨周目标：<strong>{{ probe.localCounts.persistentGoal ?? 0 }}</strong></div>
             </div>
           </div>
 
@@ -87,6 +88,7 @@ async function choose(strategy: FirstSyncStrategy): Promise<void> {
               <div>周重点：<strong>{{ probe.remoteCounts.weeklyFocus }}</strong></div>
               <div>日待办：<strong>{{ probe.remoteCounts.dailyTask }}</strong></div>
               <div>日备忘：<strong>{{ probe.remoteCounts.dailyMemo }}</strong></div>
+              <div>跨周目标：<strong>{{ probe.remoteCounts.persistentGoal ?? 0 }}</strong></div>
             </div>
             <div v-else class="ov-empty">云盘暂无历史快照</div>
             <div class="ov-time">最近更新：{{ remoteTimeLabel }}</div>

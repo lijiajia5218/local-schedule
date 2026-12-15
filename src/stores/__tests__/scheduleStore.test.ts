@@ -265,15 +265,22 @@ describe('scheduleStore MVP flows', () => {
     await store.saveMemo({ memoDate: saturday, content: '周六事项' });
     expect(store.weekendItemCount(wedWeek)).toBeGreaterThanOrEqual(1);
 
-    // Toggle only this week open
+    // Toggle only this week open, then fold it back cleanly
     store.toggleWeekWeekend(wedWeek);
     expect(store.isWeekWeekendExpanded(wedWeek)).toBe(true);
     expect(store.isWeekWeekendExpanded(addWeeks(wedWeek, 1))).toBe(false);
+
+    store.toggleWeekWeekend(wedWeek);
+    expect(store.isWeekWeekendExpanded(wedWeek)).toBe(false);
 
     // Global toggle shows all weeks and persists preference
     store.toggleHideWeekends();
     expect(store.hideWeekends).toBe(false);
     expect(store.isWeekWeekendExpanded(addWeeks(wedWeek, 1))).toBe(true);
+
+    // Per-week collapse still works even when global mode is 7-day
+    store.toggleWeekWeekend(wedWeek);
+    expect(store.isWeekWeekendExpanded(wedWeek)).toBe(false);
 
     // Toggle back to hidden -> resets per-week override
     store.toggleHideWeekends();

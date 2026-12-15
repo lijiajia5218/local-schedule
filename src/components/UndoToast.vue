@@ -21,6 +21,19 @@ const store = useScheduleStore();
     </div>
 
     <div
+      v-for="action in store.undoActions"
+      :key="action.id"
+      class="toast-item is-undo"
+    >
+      <span class="toast-msg">{{ action.message }}</span>
+      <button type="button" class="undo-btn" @click="store.executeUndoAction(action.id)">
+        <RotateCcw :size="12" />
+        <span>撤销</span>
+      </button>
+      <span class="undo-bar" />
+    </div>
+
+    <div
       v-for="notice in store.toasts"
       :key="notice.id"
       class="toast-item"
@@ -34,7 +47,7 @@ const store = useScheduleStore();
 <style scoped>
 .toast-stack {
   position: fixed;
-  bottom: 20px;
+  bottom: 72px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 60;

@@ -6,14 +6,16 @@ use chrono::{NaiveDateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
+use chrono::NaiveDate;
+
 use crate::core_schedule::{
-    build_fired_key, is_reminder_due_at, parse_time_part, week_end_of, week_start_of, AppSettings,
-    BackupPayload, DailyMemo, DailyTask, DayBundle, DueMemoReminder, GoogleAccountProfile,
-    SyncEntityCounts, SyncSnapshotV1, SyncStateRecord, SyncTombstone, SyncedSettings, WeekBundle,
-    WeeklyFocus,
+    build_fired_key, is_reminder_due_at, parse_time_part, validate_goal_status,
+    validate_goal_steps, week_end_of, week_start_of, AppSettings, BackupPayload, DailyMemo,
+    DailyTask, DayBundle, DueMemoReminder, GoogleAccountProfile, PersistentGoal, SyncEntityCounts,
+    SyncSnapshotV1, SyncStateRecord, SyncTombstone, SyncedSettings, WeekBundle, WeeklyFocus,
 };
 
-const CURRENT_SCHEMA_VERSION: i64 = 4;
+const CURRENT_SCHEMA_VERSION: i64 = 5;
 const DEFAULT_REMINDER_LEAD_MINUTES: i64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +148,23 @@ impl DataStore {
                         fired_key TEXT NOT NULL,
                         fired_at TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS persistent_goal (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        current_step INTEGER,
+                        total_steps INTEGER,
+                        target_text TEXT,
+                        note TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'done', 'dropped')),
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        started_at TEXT NOT NULL,
+                        closed_at TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_persistent_goal_status_order
+                        ON persistent_goal(status, sort_order);
 
                     CREATE TABLE IF NOT EXISTS settings (
                         key TEXT PRIMARY KEY,
@@ -347,11 +366,41 @@ impl DataStore {
                     .map_err(|e| format!("初始化 v4 sync_state 失败: {}", e))?;
 
                 self.conn
+                    .execute("UPDATE schema_version SET version = 4", [])
+                    .map_err(|e| format!("更新 v4 schema_version 失败: {}", e))?;
+                version = 4;
+            }
+
+            if version < 5 {
+                self.conn
+                    .execute_batch(
+                        "
+                        CREATE TABLE IF NOT EXISTS persistent_goal (
+                            id TEXT PRIMARY KEY,
+                            title TEXT NOT NULL,
+                            current_step INTEGER,
+                            total_steps INTEGER,
+                            target_text TEXT,
+                            note TEXT NOT NULL DEFAULT '',
+                            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'done', 'dropped')),
+                            sort_order INTEGER NOT NULL DEFAULT 0,
+                            started_at TEXT NOT NULL,
+                            closed_at TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_persistent_goal_status_order
+                            ON persistent_goal(status, sort_order);
+                        ",
+                    )
+                    .map_err(|e| format!("执行 v5 persistent_goal 建表迁移失败: {}", e))?;
+
+                self.conn
                     .execute(
                         "UPDATE schema_version SET version = ?1",
                         params![CURRENT_SCHEMA_VERSION],
                     )
-                    .map_err(|e| format!("更新 v4 schema_version 失败: {}", e))?;
+                    .map_err(|e| format!("更新 v5 schema_version 失败: {}", e))?;
             }
         }
 
@@ -947,6 +996,7 @@ impl DataStore {
             "focus" => "weekly_focus",
             "task" => "daily_task",
             "memo" => "daily_memo",
+            "goal" => "persistent_goal",
             _ => return Err(format!("不支持的排序类型: {}", kind)),
         };
 
@@ -1106,6 +1156,338 @@ impl DataStore {
         Ok(())
     }
 
+    pub fn list_persistent_goals(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Vec<PersistentGoal>, String> {
+        if let Some(st) = status {
+            validate_goal_status(st)?;
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, title, current_step, total_steps, target_text, note, status, sort_order, started_at, closed_at, created_at, updated_at
+                     FROM persistent_goal
+                     WHERE status = ?1
+                     ORDER BY sort_order ASC, created_at ASC",
+                )
+                .map_err(|e| format!("查询跨周目标失败: {}", e))?;
+            let rows = stmt
+                .query_map(params![st], map_goal_row)
+                .map_err(|e| format!("读取跨周目标失败: {}", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("解析跨周目标失败: {}", e))?;
+            return Ok(rows);
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, title, current_step, total_steps, target_text, note, status, sort_order, started_at, closed_at, created_at, updated_at
+                 FROM persistent_goal
+                 ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 WHEN 'done' THEN 2 ELSE 3 END ASC, sort_order ASC, created_at ASC",
+            )
+            .map_err(|e| format!("查询全部跨周目标失败: {}", e))?;
+        let rows = stmt
+            .query_map([], map_goal_row)
+            .map_err(|e| format!("读取全部跨周目标失败: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析全部跨周目标失败: {}", e))?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_persistent_goal(
+        &mut self,
+        id: Option<String>,
+        title: String,
+        current_step: Option<i64>,
+        total_steps: Option<i64>,
+        target_text: Option<String>,
+        note: Option<String>,
+        status: Option<String>,
+        sort_order: Option<i64>,
+        started_at: Option<String>,
+    ) -> Result<PersistentGoal, String> {
+        let trimmed_title = title.trim().to_string();
+        if trimmed_title.is_empty() {
+            return Err("跨周目标标题不能为空".to_string());
+        }
+        let (norm_cur, norm_total) = validate_goal_steps(current_step, total_steps)?;
+        let status_val = status.unwrap_or_else(|| "active".to_string());
+        validate_goal_status(&status_val)?;
+
+        let target_clean = target_text.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        });
+        let note_clean = note.unwrap_or_default().trim().to_string();
+
+        let now = Utc::now().to_rfc3339();
+        let item_id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let existing: Option<(String, String, Option<String>, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT created_at, started_at, closed_at, status, sort_order FROM persistent_goal WHERE id = ?1",
+                params![&item_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| format!("查询跨周目标失败: {}", e))?;
+
+        let (created_at, final_started_at, final_closed_at, final_order) = match existing {
+            Some((c, old_started, old_closed, old_status, old_order)) => {
+                let s_at = started_at
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(old_started);
+                let c_at = if status_val == "active" {
+                    None
+                } else if old_status == "active" || old_closed.is_none() {
+                    Some(now.clone())
+                } else {
+                    old_closed
+                };
+                (c, s_at, c_at, sort_order.unwrap_or(old_order))
+            }
+            None => {
+                let s_at = started_at
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| now.clone());
+                let c_at = if status_val == "active" {
+                    None
+                } else {
+                    Some(now.clone())
+                };
+                let order_val = match sort_order {
+                    Some(v) => v,
+                    None => self
+                        .conn
+                        .query_row(
+                            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM persistent_goal WHERE status = ?1",
+                            params![&status_val],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or(0),
+                };
+                (now.clone(), s_at, c_at, order_val)
+            }
+        };
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启跨周目标保存事务失败: {}", e))?;
+
+        tx.execute(
+            "INSERT INTO persistent_goal (id, title, current_step, total_steps, target_text, note, status, sort_order, started_at, closed_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                current_step = excluded.current_step,
+                total_steps = excluded.total_steps,
+                target_text = excluded.target_text,
+                note = excluded.note,
+                status = excluded.status,
+                sort_order = excluded.sort_order,
+                started_at = excluded.started_at,
+                closed_at = excluded.closed_at,
+                updated_at = excluded.updated_at",
+            params![
+                &item_id,
+                &trimmed_title,
+                norm_cur,
+                norm_total,
+                &target_clean,
+                &note_clean,
+                &status_val,
+                final_order,
+                &final_started_at,
+                &final_closed_at,
+                &created_at,
+                &now
+            ],
+        )
+        .map_err(|e| format!("保存跨周目标失败: {}", e))?;
+
+        Self::clear_tombstone_tx(&tx, "goal", &item_id)?;
+        Self::bump_local_change_seq_tx(&tx)?;
+        tx.commit().map_err(|e| format!("提交跨周目标保存事务失败: {}", e))?;
+
+        Ok(PersistentGoal {
+            id: item_id,
+            title: trimmed_title,
+            current_step: norm_cur,
+            total_steps: norm_total,
+            target_text: target_clean,
+            note: note_clean,
+            status: status_val,
+            sort_order: final_order,
+            started_at: final_started_at,
+            closed_at: final_closed_at,
+            created_at,
+            updated_at: now,
+        })
+    }
+
+    pub fn transition_goal_status(
+        &mut self,
+        id: &str,
+        next_status: &str,
+    ) -> Result<PersistentGoal, String> {
+        validate_goal_status(next_status)?;
+        let existing: PersistentGoal = self
+            .conn
+            .query_row(
+                "SELECT id, title, current_step, total_steps, target_text, note, status, sort_order, started_at, closed_at, created_at, updated_at
+                 FROM persistent_goal WHERE id = ?1",
+                params![id],
+                map_goal_row,
+            )
+            .optional()
+            .map_err(|e| format!("查询跨周目标失败: {}", e))?
+            .ok_or_else(|| format!("未找到跨周目标: {}", id))?;
+
+        let now = Utc::now().to_rfc3339();
+        let next_closed_at = if next_status == "active" {
+            None
+        } else {
+            Some(now.clone())
+        };
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启目标状态切换事务失败: {}", e))?;
+
+        tx.execute(
+            "UPDATE persistent_goal SET status = ?1, closed_at = ?2, updated_at = ?3 WHERE id = ?4",
+            params![next_status, &next_closed_at, &now, id],
+        )
+        .map_err(|e| format!("更新跨周目标状态失败: {}", e))?;
+
+        Self::clear_tombstone_tx(&tx, "goal", id)?;
+        Self::bump_local_change_seq_tx(&tx)?;
+        tx.commit().map_err(|e| format!("提交目标状态切换事务失败: {}", e))?;
+
+        Ok(PersistentGoal {
+            status: next_status.to_string(),
+            closed_at: next_closed_at,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn reorder_persistent_goals(&mut self, ordered_ids: Vec<String>) -> Result<(), String> {
+        self.reorder_items("goal", ordered_ids)
+    }
+
+    pub fn delete_persistent_goal(&mut self, id: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启删除跨周目标事务失败: {}", e))?;
+        tx.execute("DELETE FROM persistent_goal WHERE id = ?1", params![id])
+            .map_err(|e| format!("删除跨周目标失败: {}", e))?;
+        Self::record_tombstone_tx(&tx, "goal", id, &now)?;
+        Self::bump_local_change_seq_tx(&tx)?;
+        tx.commit().map_err(|e| format!("提交删除跨周目标事务失败: {}", e))?;
+        Ok(())
+    }
+
+    pub fn move_task_to_date(
+        &mut self,
+        id: &str,
+        target_date: String,
+        target_sort_order: Option<i64>,
+    ) -> Result<DailyTask, String> {
+        NaiveDate::parse_from_str(&target_date, "%Y-%m-%d")
+            .map_err(|_| format!("无效目标日期格式「{}」，应为 YYYY-MM-DD", target_date))?;
+
+        let existing: DailyTask = self
+            .conn
+            .query_row(
+                "SELECT id, task_date, start_time, end_time, title, is_done, sort_order, created_at, updated_at
+                 FROM daily_task WHERE id = ?1",
+                params![id],
+                map_task_row,
+            )
+            .optional()
+            .map_err(|e| format!("查询待办失败: {}", e))?
+            .ok_or_else(|| format!("未找到待办: {}", id))?;
+
+        let now = Utc::now().to_rfc3339();
+
+        let (order_val, sibling_updates): (i64, Vec<(String, i64)>) =
+            if let Some(explicit) = target_sort_order {
+                (explicit, Vec::new())
+            } else {
+                let siblings: Vec<(String, String, i64)> = {
+                    let mut stmt = self
+                        .conn
+                        .prepare(
+                            "SELECT id, start_time, sort_order FROM daily_task
+                             WHERE task_date = ?1 AND id != ?2
+                             ORDER BY sort_order ASC, start_time ASC, end_time ASC, created_at ASC",
+                        )
+                        .map_err(|e| format!("查询目标日期顺序失败: {}", e))?;
+                    let rows = stmt
+                        .query_map(params![&target_date, id], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
+                        .map_err(|e| format!("读取目标日期顺序失败: {}", e))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("解析目标日期顺序失败: {}", e))?;
+                    rows
+                };
+                let insert_pos = siblings
+                    .iter()
+                    .position(|(_, st, _)| st.as_str() > existing.start_time.as_str())
+                    .unwrap_or(siblings.len());
+                let mut updates = Vec::new();
+                for (i, (sib_id, _, cur_order)) in siblings.iter().enumerate() {
+                    let target_order = if i >= insert_pos {
+                        (i + 1) as i64
+                    } else {
+                        i as i64
+                    };
+                    if target_order != *cur_order {
+                        updates.push((sib_id.clone(), target_order));
+                    }
+                }
+                (insert_pos as i64, updates)
+            };
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启跨天改期事务失败: {}", e))?;
+
+        for (sib_id, sib_order) in sibling_updates {
+            tx.execute(
+                "UPDATE daily_task SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
+                params![sib_order, &now, sib_id],
+            )
+            .map_err(|e| format!("更新目标日期排序失败: {}", e))?;
+        }
+
+        tx.execute(
+            "UPDATE daily_task SET task_date = ?1, sort_order = ?2, updated_at = ?3 WHERE id = ?4",
+            params![&target_date, order_val, &now, id],
+        )
+        .map_err(|e| format!("更新待办日期失败: {}", e))?;
+
+        Self::bump_local_change_seq_tx(&tx)?;
+        tx.commit().map_err(|e| format!("提交跨天改期事务失败: {}", e))?;
+
+        Ok(DailyTask {
+            task_date: target_date,
+            sort_order: order_val,
+            updated_at: now,
+            ..existing
+        })
+    }
+
     pub fn collect_due_memo_reminders(
         &self,
         now_local: NaiveDateTime,
@@ -1222,12 +1604,15 @@ impl DataStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("解析日备忘失败: {}", e))?;
 
+        let persistent_goals = self.list_persistent_goals(None)?;
+
         Ok(BackupPayload {
             exported_at: Utc::now().to_rfc3339(),
             schema_version: CURRENT_SCHEMA_VERSION,
             weekly_focus,
             daily_task,
             daily_memo,
+            persistent_goals,
         })
     }
 
@@ -1264,6 +1649,7 @@ impl DataStore {
         let old_focus_ids = collect_ids("weekly_focus")?;
         let old_task_ids = collect_ids("daily_task")?;
         let old_memo_ids = collect_ids("daily_memo")?;
+        let old_goal_ids = collect_ids("persistent_goal")?;
 
         let new_focus_ids: HashSet<&str> =
             payload.weekly_focus.iter().map(|i| i.id.as_str()).collect();
@@ -1271,6 +1657,8 @@ impl DataStore {
             payload.daily_task.iter().map(|i| i.id.as_str()).collect();
         let new_memo_ids: HashSet<&str> =
             payload.daily_memo.iter().map(|i| i.id.as_str()).collect();
+        let new_goal_ids: HashSet<&str> =
+            payload.persistent_goals.iter().map(|i| i.id.as_str()).collect();
 
         for old_id in old_focus_ids {
             if !new_focus_ids.contains(old_id.as_str()) {
@@ -1287,6 +1675,11 @@ impl DataStore {
                 Self::record_tombstone_tx(&tx, "memo", &old_id, &now)?;
             }
         }
+        for old_id in old_goal_ids {
+            if !new_goal_ids.contains(old_id.as_str()) {
+                Self::record_tombstone_tx(&tx, "goal", &old_id, &now)?;
+            }
+        }
 
         tx.execute("DELETE FROM weekly_focus", [])
             .map_err(|e| format!("清空周重点失败: {}", e))?;
@@ -1294,6 +1687,8 @@ impl DataStore {
             .map_err(|e| format!("清空日任务失败: {}", e))?;
         tx.execute("DELETE FROM daily_memo", [])
             .map_err(|e| format!("清空日备忘失败: {}", e))?;
+        tx.execute("DELETE FROM persistent_goal", [])
+            .map_err(|e| format!("清空跨周目标失败: {}", e))?;
         tx.execute("DELETE FROM memo_reminder_fired", [])
             .map_err(|e| format!("清空提醒去重记录失败: {}", e))?;
 
@@ -1370,6 +1765,34 @@ impl DataStore {
             Self::clear_tombstone_tx(&tx, "memo", &item.id)?;
         }
 
+        for item in payload.persistent_goals {
+            let updated_at = if is_synced_bound {
+                now.clone()
+            } else {
+                item.updated_at
+            };
+            tx.execute(
+                "INSERT INTO persistent_goal (id, title, current_step, total_steps, target_text, note, status, sort_order, started_at, closed_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    item.id,
+                    item.title,
+                    item.current_step,
+                    item.total_steps,
+                    item.target_text,
+                    item.note,
+                    item.status,
+                    item.sort_order,
+                    item.started_at,
+                    item.closed_at,
+                    item.created_at,
+                    updated_at
+                ],
+            )
+            .map_err(|e| format!("恢复跨周目标失败: {}", e))?;
+            Self::clear_tombstone_tx(&tx, "goal", &item.id)?;
+        }
+
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交恢复事务失败: {}", e))?;
         Ok(())
@@ -1388,10 +1811,15 @@ impl DataStore {
             .conn
             .query_row("SELECT COUNT(*) FROM daily_memo", [], |r| r.get(0))
             .map_err(|e| format!("统计日备忘数量失败: {}", e))?;
+        let persistent_goal: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM persistent_goal", [], |r| r.get(0))
+            .map_err(|e| format!("统计跨周目标数量失败: {}", e))?;
         Ok(SyncEntityCounts {
             weekly_focus: weekly_focus.max(0) as usize,
             daily_task: daily_task.max(0) as usize,
             daily_memo: daily_memo.max(0) as usize,
+            persistent_goal: persistent_goal.max(0) as usize,
         })
     }
 
@@ -1539,6 +1967,7 @@ impl DataStore {
             weekly_focus: backup.weekly_focus,
             daily_task: backup.daily_task,
             daily_memo: backup.daily_memo,
+            persistent_goals: backup.persistent_goals,
             tombstones,
             synced_settings: Some(SyncedSettings {
                 reminder_lead_minutes: settings.reminder_lead_minutes,
@@ -1585,6 +2014,8 @@ impl DataStore {
                 .map_err(|e| format!("同步清理日任务失败: {}", e))?;
             tx.execute("DELETE FROM daily_memo", [])
                 .map_err(|e| format!("同步清理日备忘失败: {}", e))?;
+            tx.execute("DELETE FROM persistent_goal", [])
+                .map_err(|e| format!("同步清理跨周目标失败: {}", e))?;
             tx.execute("DELETE FROM sync_tombstone", [])
                 .map_err(|e| format!("同步清理墓碑表失败: {}", e))?;
 
@@ -1641,6 +2072,28 @@ impl DataStore {
                     ],
                 )
                 .map_err(|e| format!("同步写入日备忘失败: {}", e))?;
+            }
+
+            for item in &snapshot.persistent_goals {
+                tx.execute(
+                    "INSERT INTO persistent_goal (id, title, current_step, total_steps, target_text, note, status, sort_order, started_at, closed_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        item.id,
+                        item.title,
+                        item.current_step,
+                        item.total_steps,
+                        item.target_text,
+                        item.note,
+                        item.status,
+                        item.sort_order,
+                        item.started_at,
+                        item.closed_at,
+                        item.created_at,
+                        item.updated_at
+                    ],
+                )
+                .map_err(|e| format!("同步写入跨周目标失败: {}", e))?;
             }
 
             for tomb in &snapshot.tombstones {
@@ -1775,6 +2228,23 @@ fn map_memo_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DailyMemo> {
         sort_order: row.get(4)?,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
+    })
+}
+
+fn map_goal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistentGoal> {
+    Ok(PersistentGoal {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        current_step: row.get(2)?,
+        total_steps: row.get(3)?,
+        target_text: row.get(4)?,
+        note: row.get(5)?,
+        status: row.get(6)?,
+        sort_order: row.get(7)?,
+        started_at: row.get(8)?,
+        closed_at: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -1944,7 +2414,7 @@ mod tests {
         }
 
         let store = DataStore::open_at_dir(dir.clone()).unwrap();
-        assert_eq!(store.get_settings().unwrap().schema_version, 4);
+        assert_eq!(store.get_settings().unwrap().schema_version, 5);
         let day = store.get_day("2026-11-25").unwrap();
         assert_eq!(day.tasks.len(), 2);
         assert_eq!(day.tasks[0].id, "early");
@@ -1958,7 +2428,7 @@ mod tests {
         // Re-opening migrated DB must be idempotent
         drop(store);
         let reopened = DataStore::open_at_dir(dir.clone()).unwrap();
-        assert_eq!(reopened.get_settings().unwrap().schema_version, 4);
+        assert_eq!(reopened.get_settings().unwrap().schema_version, 5);
         assert_eq!(reopened.get_day("2026-11-25").unwrap().memos[0].reminder_time, None);
         let sync_state = reopened.get_sync_state().unwrap();
         assert_eq!(sync_state.local_change_seq, 1);
@@ -2022,7 +2492,7 @@ mod tests {
 
         let store = DataStore::open_at_dir(dir.clone()).unwrap();
         let cfg = store.get_settings().unwrap();
-        assert_eq!(cfg.schema_version, 4);
+        assert_eq!(cfg.schema_version, 5);
         assert_eq!(cfg.reminder_lead_minutes, 10);
         assert!(cfg.close_to_tray);
         let day = store.get_day("2026-11-27").unwrap();
@@ -2091,7 +2561,7 @@ mod tests {
         }
 
         let mut store = DataStore::open_at_dir(dir.clone()).unwrap();
-        assert_eq!(store.get_settings().unwrap().schema_version, 4);
+        assert_eq!(store.get_settings().unwrap().schema_version, 5);
         let init_sync = store.get_sync_state().unwrap();
         assert_eq!(init_sync.local_change_seq, 1);
         assert_eq!(init_sync.last_synced_seq, 0);
@@ -2167,6 +2637,7 @@ mod tests {
                 updated_at: "2026-01-01T00:00:00Z".to_string(),
             }],
             daily_memo: vec![],
+            persistent_goals: vec![],
         };
         store.restore_all(old_backup).unwrap();
         let (post_restore, _) = store.export_sync_snapshot("Mac").unwrap();
@@ -2445,6 +2916,101 @@ mod tests {
         let final_day = store.get_day("2026-12-01").unwrap();
         assert_eq!(final_day.memos.len(), 3);
         assert_eq!(store.get_sync_state().unwrap().last_sync_status, "synced");
+
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_persistent_goals_lifecycle_tombstone_and_move_task() {
+        let (mut store, dir) = temp_store("goals_and_move");
+
+        let g1 = store
+            .upsert_persistent_goal(
+                None,
+                "精读三篇论文".to_string(),
+                Some(1),
+                Some(3),
+                Some("12/25前".to_string()),
+                Some("已完成第一篇".to_string()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(g1.status, "active");
+        assert_eq!(g1.closed_at, None);
+        assert_eq!(g1.current_step, Some(1));
+        assert_eq!(g1.total_steps, Some(3));
+
+        // Invalid step count rejected
+        assert!(store
+            .upsert_persistent_goal(
+                None,
+                "非法进度".to_string(),
+                Some(4),
+                Some(3),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err());
+
+        // Transition to paused -> sets closed_at; restore to active -> clears closed_at
+        let paused = store.transition_goal_status(&g1.id, "paused").unwrap();
+        assert_eq!(paused.status, "paused");
+        assert!(paused.closed_at.is_some());
+        assert!(store.list_persistent_goals(Some("active")).unwrap().is_empty());
+        assert_eq!(store.list_persistent_goals(Some("paused")).unwrap().len(), 1);
+
+        let restored = store.transition_goal_status(&g1.id, "active").unwrap();
+        assert_eq!(restored.status, "active");
+        assert_eq!(restored.closed_at, None);
+
+        // Delete records goal tombstone
+        store.delete_persistent_goal(&g1.id).unwrap();
+        let (snap, _) = store.export_sync_snapshot("Mac").unwrap();
+        assert!(snap
+            .tombstones
+            .iter()
+            .any(|t| t.entity_type == "goal" && t.entity_id == g1.id));
+
+        // Cross-day task reschedule recalculates chronological sort_order
+        let t_late = store
+            .upsert_task(
+                None,
+                "2026-12-02".to_string(),
+                "15:00".to_string(),
+                "16:00".to_string(),
+                "周三下午".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        let t_move = store
+            .upsert_task(
+                None,
+                "2026-12-01".to_string(),
+                "10:00".to_string(),
+                "11:00".to_string(),
+                "周二改期任务".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        let moved = store
+            .move_task_to_date(&t_move.id, "2026-12-02".to_string(), None)
+            .unwrap();
+        assert_eq!(moved.task_date, "2026-12-02");
+        assert_eq!(moved.sort_order, 0);
+        let wed = store.get_day("2026-12-02").unwrap();
+        assert_eq!(wed.tasks.len(), 2);
+        assert_eq!(wed.tasks[0].id, t_move.id);
+        assert_eq!(wed.tasks[1].id, t_late.id);
+        assert_eq!(wed.tasks[1].sort_order, 1);
+        assert!(store.get_day("2026-12-01").unwrap().tasks.is_empty());
 
         drop(store);
         let _ = fs::remove_dir_all(dir);

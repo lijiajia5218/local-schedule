@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue';
-import { ArrowUpRight, ChevronLeft, Download, PanelRightClose } from 'lucide-vue-next';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { ArrowUpRight, ChevronLeft, ChevronRight, Download, PanelRightClose } from 'lucide-vue-next';
 import DayMemosCell from '@/components/DayMemosCell.vue';
 import DayTasksCell from '@/components/DayTasksCell.vue';
 import WeeklyFocusPanel from '@/components/WeeklyFocusPanel.vue';
 import { formatWeekRangeLabel, getWeekDates, todayStr } from '@/core/dateUtils';
 import { useScheduleStore } from '@/stores/scheduleStore';
+import type { DailyTask } from '@/types/schedule';
 
 const props = defineProps<{
   weekStart: string;
@@ -25,6 +26,30 @@ const weekendCount = computed(() => store.weekendItemCount(props.weekStart));
 const weekRangeLabel = computed(() => formatWeekRangeLabel(props.weekStart));
 const isCurrentWeek = computed(() => days.value.some((d) => d.isToday));
 const isActiveWeek = computed(() => store.activeWeekStart === props.weekStart);
+const focusedDate = computed(() => store.focusedDateForWeek(props.weekStart));
+
+const dragOverDate = ref<string | null>(null);
+const nowTimeLabel = ref('');
+let nowTimer: ReturnType<typeof setInterval> | null = null;
+
+function updateNowLabel(): void {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  nowTimeLabel.value = `${hh}:${mm}`;
+}
+
+onMounted(() => {
+  updateNowLabel();
+  nowTimer = setInterval(updateNowLabel, 60_000);
+});
+
+onUnmounted(() => {
+  if (nowTimer) {
+    clearInterval(nowTimer);
+    nowTimer = null;
+  }
+});
 
 const bundle = computed(() => store.weeksByStart[props.weekStart]);
 
@@ -49,9 +74,85 @@ const progressStats = computed(() => {
   };
 });
 
+function parseMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return 480;
+  return h * 60 + m;
+}
+
+interface DensitySegment {
+  id: string;
+  leftPct: number;
+  widthPct: number;
+  isDone: boolean;
+}
+
+function densitySegmentsForDate(date: string): DensitySegment[] {
+  const dayTasks = store.tasksForDate(date);
+  const START_MIN = 8 * 60; // 08:00
+  const SPAN_MIN = 14 * 60; // 08:00 - 22:00
+  return dayTasks.map((t) => {
+    const start = Math.max(START_MIN, Math.min(START_MIN + SPAN_MIN, parseMinutes(t.startTime)));
+    const end = Math.max(start + 15, Math.min(START_MIN + SPAN_MIN, parseMinutes(t.endTime)));
+    const leftPct = ((start - START_MIN) / SPAN_MIN) * 100;
+    const widthPct = Math.max(3, ((end - start) / SPAN_MIN) * 100);
+    return {
+      id: t.id,
+      leftPct,
+      widthPct: Math.min(100 - leftPct, widthPct),
+      isDone: t.isDone,
+    };
+  });
+}
+
+function handleFocusDay(date: string): void {
+  store.setFocusedDateForWeek(props.weekStart, date);
+}
+
 function handleExportClick(): void {
   store.setActiveWeek(props.weekStart);
   emit('exportWeek', props.weekStart);
+}
+
+function findTaskAcrossWeeks(taskId: string): DailyTask | null {
+  for (const b of Object.values(store.weeksByStart)) {
+    const found = b.tasks.find((t) => t.id === taskId);
+    if (found) return found;
+  }
+  return null;
+}
+
+function handleColDragOver(date: string, e: DragEvent): void {
+  if (!e.dataTransfer?.types.includes('application/x-localschedule-task')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  dragOverDate.value = date;
+}
+
+function handleColDragLeave(date: string, e: DragEvent): void {
+  const related = e.relatedTarget as Node | null;
+  const current = e.currentTarget as HTMLElement | null;
+  if (current && related && current.contains(related)) return;
+  if (dragOverDate.value === date) {
+    dragOverDate.value = null;
+  }
+}
+
+async function handleColDrop(targetDate: string, e: DragEvent): Promise<void> {
+  dragOverDate.value = null;
+  const raw = e.dataTransfer?.getData('application/x-localschedule-task');
+  if (!raw) return;
+  e.preventDefault();
+  try {
+    const payload = JSON.parse(raw) as { taskId: string; fromDate: string };
+    if (!payload.taskId || payload.fromDate === targetDate) return;
+    const task = findTaskAcrossWeeks(payload.taskId);
+    if (!task) return;
+    store.setFocusedDateForWeek(props.weekStart, targetDate);
+    await store.moveTaskToDate(task, targetDate);
+  } catch {
+    // ignore malformed drag payload
+  }
 }
 </script>
 
@@ -92,80 +193,117 @@ function handleExportClick(): void {
 
     <WeeklyFocusPanel :week-start="weekStart" />
 
-    <div class="week-grid-scroll">
-      <div
-        class="week-calendar-grid"
-        :class="{ 'is-weekend-collapsed': !showWeekend }"
-        role="grid"
-        :aria-label="`${weekRangeLabel} 日程`"
-      >
-        <!-- Row 1: 对齐的列头（5 工作日或 7 天） -->
-        <header
+    <div class="week-flex-container" role="grid" :aria-label="`${weekRangeLabel} 日程`">
+      <div class="week-elastic-row">
+        <div
           v-for="(day, colIndex) in visibleDays"
-          :key="`h-${day.date}`"
-          class="day-header"
+          :key="day.date"
+          class="day-column"
           :class="{
+            'is-focused': focusedDate === day.date,
             'is-today': day.isToday,
             'is-weekend': day.isWeekend,
-            'is-last-col': showWeekend && colIndex === 6,
+            'is-last-col': showWeekend && colIndex === visibleDays.length - 1,
+            'is-drop-target': dragOverDate === day.date,
           }"
-          :style="{ gridColumn: colIndex + 1, gridRow: 1 }"
-          title="查看日视图"
-          @click="store.openDayView(day.date)"
+          @click="handleFocusDay(day.date)"
+          @dragover="handleColDragOver(day.date, $event)"
+          @dragleave="handleColDragLeave(day.date, $event)"
+          @drop="handleColDrop(day.date, $event)"
         >
-          <div class="day-heading">
-            <span class="weekday-text">{{ day.weekdayLabel }}</span>
-            <span class="day-number tabular-nums" :class="{ 'is-today-num': day.isToday }">
-              {{ day.dayNum }}
-            </span>
+          <span class="focus-hairline" aria-hidden="true" />
+
+          <header class="day-header">
+            <div class="day-heading">
+              <span class="weekday-text">{{ day.weekdayLabel }}</span>
+              <span class="day-number tabular-nums" :class="{ 'is-today-num': day.isToday }">
+                {{ day.dayNum }}
+              </span>
+            </div>
+
+            <div class="day-header-actions">
+              <button
+                v-if="showWeekend && colIndex === 6"
+                type="button"
+                class="collapse-weekend-btn"
+                title="收起本周周末"
+                @click.stop="store.toggleWeekWeekend(weekStart)"
+              >
+                <PanelRightClose :size="12" :stroke-width="1.8" />
+              </button>
+              <button
+                type="button"
+                class="open-day-btn"
+                title="进入日视图"
+                @click.stop="store.openDayView(day.date)"
+              >
+                <ArrowUpRight :size="12" :stroke-width="1.8" />
+              </button>
+            </div>
+          </header>
+
+          <!-- Ambient 08:00–22:00 Time Density Rhythm Strip -->
+          <div class="density-strip" aria-hidden="true">
+            <span
+              v-for="seg in densitySegmentsForDate(day.date)"
+              :key="seg.id"
+              class="density-seg"
+              :class="{ 'is-done': seg.isDone }"
+              :style="{ left: `${seg.leftPct}%`, width: `${seg.widthPct}%` }"
+            />
           </div>
-          <div class="day-header-actions">
-            <button
-              v-if="showWeekend && store.hideWeekends && colIndex === 6"
-              type="button"
-              class="collapse-weekend-btn"
-              title="收起本周周末"
-              @click.stop="store.toggleWeekWeekend(weekStart)"
-            >
-              <PanelRightClose :size="12" :stroke-width="1.8" />
-            </button>
-            <span class="open-day-hint">
-              <ArrowUpRight :size="12" :stroke-width="1.8" />
-            </span>
+
+          <!-- Smooth 0fr <-> 1fr Live "Now" Indicator on Today when focused -->
+          <div
+            v-if="day.isToday"
+            class="now-indicator-wrap"
+            :class="{ 'is-visible': focusedDate === day.date }"
+          >
+            <div class="now-indicator-inner">
+              <div class="now-indicator">
+                <span class="now-dot" />
+                <span class="now-time tabular-nums">{{ nowTimeLabel }}</span>
+                <span class="now-line" />
+              </div>
+            </div>
           </div>
-        </header>
 
-        <!-- Row 2: 每日待办区（底部分割线横跨可见列完全对齐） -->
-        <DayTasksCell
-          v-for="(day, colIndex) in visibleDays"
-          :key="`t-${day.date}`"
-          :day="day"
-          :col-index="colIndex"
-          :is-last-col="showWeekend && colIndex === 6"
-        />
+          <DayTasksCell
+            :day="day"
+            :col-index="colIndex"
+            :is-last-col="showWeekend && colIndex === visibleDays.length - 1"
+          />
 
-        <!-- Row 3: 每日备忘区（位于同一水平分割线之下） -->
-        <DayMemosCell
-          v-for="(day, colIndex) in visibleDays"
-          :key="`m-${day.date}`"
-          :day="day"
-          :col-index="colIndex"
-          :is-last-col="showWeekend && colIndex === 6"
-        />
+          <DayMemosCell
+            :day="day"
+            :col-index="colIndex"
+            :is-last-col="showWeekend && colIndex === visibleDays.length - 1"
+          />
+        </div>
 
-        <!-- 折叠态右侧周末窄提示条（跨越全部 3 行） -->
+        <!-- 右侧周末展开/收起对称窄条 -->
         <button
-          v-if="!showWeekend"
           type="button"
           class="weekend-rail"
-          :class="{ 'has-items': weekendCount > 0 }"
-          :style="{ gridColumn: 6, gridRow: '1 / 4' }"
-          :title="weekendCount > 0 ? `展开周末（${weekendCount} 条记录）` : '展开本周周末'"
+          :class="{
+            'is-expanded': showWeekend,
+            'has-items': !showWeekend && weekendCount > 0,
+          }"
+          :title="
+            showWeekend
+              ? '收起本周周末'
+              : weekendCount > 0
+                ? `展开周末（${weekendCount} 条记录）`
+                : '展开本周周末'
+          "
           @click.stop="store.toggleWeekWeekend(weekStart)"
         >
-          <ChevronLeft :size="12" :stroke-width="1.9" class="rail-chevron" />
-          <span class="rail-label">周末</span>
-          <span v-if="weekendCount > 0" class="rail-badge tabular-nums">{{ weekendCount }}</span>
+          <ChevronRight v-if="showWeekend" :size="12" :stroke-width="1.9" class="rail-chevron" />
+          <ChevronLeft v-else :size="12" :stroke-width="1.9" class="rail-chevron" />
+          <span class="rail-label">{{ showWeekend ? '收起' : '周末' }}</span>
+          <span v-if="!showWeekend && weekendCount > 0" class="rail-badge tabular-nums">
+            {{ weekendCount }}
+          </span>
         </button>
       </div>
     </div>
@@ -180,19 +318,19 @@ function handleExportClick(): void {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-xs);
   overflow: hidden;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .week-block.is-current {
   border-color: var(--accent-border);
-  box-shadow: 0 4px 18px rgba(74, 100, 130, 0.07), 0 1px 2px rgba(28, 32, 38, 0.03);
+  box-shadow: 0 6px 24px rgba(74, 100, 130, 0.08), 0 1px 2px rgba(28, 32, 38, 0.03);
 }
 
 .week-block-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 9px 16px;
+  padding: 10px 16px;
   background: var(--bg-surface-subtle);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -210,7 +348,6 @@ function handleExportClick(): void {
 .week-range {
   font-size: var(--text-md);
   font-weight: var(--weight-medium);
-  letter-spacing: 0;
   color: var(--text-ink);
 }
 
@@ -254,7 +391,7 @@ function handleExportClick(): void {
   height: 100%;
   border-radius: var(--radius-pill);
   background: var(--success);
-  transition: width 0.25s cubic-bezier(0.2, 0, 0, 1);
+  transition: width 0.28s var(--ease-fluid);
 }
 
 .export-week-btn {
@@ -266,55 +403,82 @@ function handleExportClick(): void {
   opacity: 0.9;
 }
 
-.week-grid-scroll {
+.week-flex-container {
   width: 100%;
   overflow-x: auto;
 }
 
-.week-calendar-grid {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(175px, 1fr));
-  grid-template-rows: auto minmax(98px, auto) minmax(60px, auto);
-  min-width: 1225px;
+.week-elastic-row {
+  display: flex;
+  align-items: stretch;
+  min-width: 780px;
 }
 
-.week-calendar-grid.is-weekend-collapsed {
-  grid-template-columns: repeat(5, minmax(210px, 1fr)) 32px;
-  min-width: 1082px;
+.day-column {
+  position: relative;
+  flex: 1 1 0%;
+  min-width: 118px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-subtle);
+  transition:
+    flex-grow 0.44s var(--ease-fluid),
+    background-color 0.25s ease;
+  will-change: flex-grow;
+}
+
+.day-column.is-last-col {
+  border-right: none;
+}
+
+.day-column.is-weekend {
+  background: var(--bg-weekend);
+}
+
+.day-column.is-today {
+  background: var(--bg-today);
+}
+
+.day-column.is-focused {
+  flex-grow: 2.35;
+  background: #ffffff;
+}
+
+.day-column.is-focused.is-today {
+  background: #f9fbfe;
+}
+
+.day-column.is-drop-target {
+  background: rgba(74, 100, 130, 0.085);
+  box-shadow: inset 0 0 0 1.5px var(--accent-border);
+}
+
+.focus-hairline {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2.5px;
+  background: var(--accent);
+  transform: scaleX(0);
+  transform-origin: center;
+  transition: transform 0.36s var(--ease-fluid);
+  z-index: 2;
+}
+
+.day-column.is-focused .focus-hairline,
+.day-column.is-today .focus-hairline {
+  transform: scaleX(1);
 }
 
 .day-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 12px;
-  background: var(--bg-surface);
-  border-right: 1px solid var(--border-subtle);
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 9px 11px 7px;
   cursor: pointer;
   user-select: none;
-  transition: background-color 0.12s ease;
-}
-
-.day-header.is-last-col {
-  border-right: none;
-}
-
-.day-header.is-weekend {
-  background: var(--bg-weekend);
-}
-
-.day-header.is-today {
-  background: var(--bg-today);
-  box-shadow: inset 0 2.5px 0 var(--accent);
-}
-
-.day-header:hover {
-  background: var(--bg-hover);
-}
-
-.day-header.is-today:hover {
-  background: var(--bg-today-hover);
 }
 
 .day-heading {
@@ -329,10 +493,10 @@ function handleExportClick(): void {
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
   color: var(--text-tertiary);
-  white-space: nowrap;
 }
 
-.day-header.is-today .weekday-text {
+.day-column.is-focused .weekday-text,
+.day-column.is-today .weekday-text {
   color: var(--accent);
   font-weight: var(--weight-semibold);
 }
@@ -341,7 +505,6 @@ function handleExportClick(): void {
   font-size: var(--text-md);
   font-weight: var(--weight-semibold);
   color: var(--text-primary);
-  white-space: nowrap;
   line-height: 1;
 }
 
@@ -356,17 +519,17 @@ function handleExportClick(): void {
   background: var(--accent);
   color: #ffffff;
   font-size: var(--text-sm);
-  font-weight: var(--weight-semibold);
   box-shadow: 0 1px 2px rgba(74, 100, 130, 0.28);
 }
 
 .day-header-actions {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
 }
 
-.collapse-weekend-btn {
+.collapse-weekend-btn,
+.open-day-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -376,24 +539,92 @@ function handleExportClick(): void {
   border-radius: var(--radius-xs);
   background: transparent;
   color: var(--text-tertiary);
-  transition: background-color 0.12s ease, color 0.12s ease;
+  cursor: pointer;
+  transition: opacity 0.14s ease, background-color 0.12s ease, color 0.12s ease;
 }
 
-.collapse-weekend-btn:hover {
+.open-day-btn {
+  opacity: 0;
+}
+
+.day-column:hover .open-day-btn,
+.day-column.is-focused .open-day-btn {
+  opacity: 0.85;
+}
+
+.collapse-weekend-btn:hover,
+.open-day-btn:hover {
   background: rgba(31, 36, 43, 0.08);
   color: var(--text-primary);
-}
-
-.open-day-hint {
-  opacity: 0;
-  color: var(--text-tertiary);
-  display: inline-flex;
-  align-items: center;
-  transition: opacity 0.12s ease;
-}
-
-.day-header:hover .open-day-hint {
   opacity: 1;
+}
+
+.density-strip {
+  position: relative;
+  height: 4px;
+  margin: 0 10px 6px;
+  border-radius: 999px;
+  background: rgba(31, 36, 43, 0.055);
+  overflow: hidden;
+}
+
+.density-seg {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: rgba(74, 100, 130, 0.55);
+  transition: left 0.24s ease, width 0.24s ease, background-color 0.2s ease;
+}
+
+.density-seg.is-done {
+  background: rgba(70, 131, 103, 0.65);
+}
+
+.now-indicator-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 0.34s var(--ease-fluid),
+    opacity 0.24s ease;
+}
+
+.now-indicator-wrap.is-visible {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.now-indicator-inner {
+  overflow: hidden;
+}
+
+.now-indicator {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 10px 6px;
+}
+
+.now-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warning);
+  flex-shrink: 0;
+}
+
+.now-time {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--warning);
+}
+
+.now-line {
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(184, 123, 40, 0.5) 0%, rgba(184, 123, 40, 0.08) 100%);
 }
 
 .weekend-rail {
@@ -403,13 +634,20 @@ function handleExportClick(): void {
   justify-content: center;
   gap: 6px;
   width: 32px;
+  flex-shrink: 0;
   padding: 8px 2px;
   border: none;
+  border-left: 1px solid var(--border-subtle);
   background: var(--bg-weekend);
   color: var(--text-tertiary);
   cursor: pointer;
   user-select: none;
   transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.weekend-rail.is-expanded {
+  width: 26px;
+  background: var(--bg-surface-subtle);
 }
 
 .weekend-rail:hover {
