@@ -2,8 +2,14 @@
 
 轻量级本地日程管理桌面客户端（支持 **macOS + Windows**），基于 **Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite (`rusqlite`)** 构建。坚持 Local-First 本地优先存储，同时支持可选的 Google 账号登录与个人 Google Drive 云盘自动同步。
 
-## 核心特性（v0.6.4）
+## 核心特性（v0.7.0）
 
+- **暖纸手账空间重构、跨周目标与弹性焦点流（v0.7.0）**：
+  - **双区暖纸手账空间（`EditorialSpine`）**：取消传统顶部通栏，改为左侧可收折手账书脊（撕页式今日日期牌、跨周目标卡片组、云同步状态与导出/设置入口，双层常驻 DOM 交叉过渡）+ 右侧纯粹暖纸画布，保留周/日视图切换与 `5天 / 7天` 视图切换。
+  - **跨周目标常驻与四态生命周期（`PersistentGoal`）**：支持纯文本速记（如 `精读三篇论文 0/3 @12/25`），点击卡片左侧进度环直接 `+1` 推进，点击卡片原地展开编辑标题/预期节点/备注/步数与切换「进行中 / 暂搁 / 已完成 / 已放弃」四态；右侧归档抽屉（`GoalArchiveDrawer`）支持分类查看、一键恢复与删除，状态变更接入 5 秒撤销队列，周报 Markdown 导出同步附带进行中的跨周目标。
+  - **60fps 弹性焦点列周流与时间密度微光轨**：每周日期列采用 `flex-grow` 弹性过渡，当前焦点日自动展宽为 `2.35×` 主页并内嵌今日实时时间线；列头下方嵌入 `08:00–22:00` 全天时间密度微光轨，直观映射各日待办占用与完成分布。
+  - **跨天拖拽改期与底部悬浮快捕岛（`QuickCaptureIsland`）**：支持将日待办卡片跨日期列直接拖拽改期；底部悬浮快捕岛支持 `/` 或 `Cmd/Ctrl + J` 快捷聚焦，自动识别 `目标：...`（跨周目标）、`· ...` / `- ...`（日备忘，含 `@时间` 提醒）与时间段/纯标题（日待办）并录入当前焦点日。
+  - **SQLite Schema v5 与向后兼容跨端同步**：本地数据库升级至 Schema v5（`persistent_goal` 表与 `'goal'` 墓碑记录），`SyncSnapshotV1` 新增 `persistentGoals` 字段并兼容旧版快照。
 - **自动更新发布原子化与客户端错误诊断修复（v0.6.4）**：
   - 修复 GitHub Actions 发版流水线（`.github/workflows/release.yml`）因 `releaseDraft: false` 导致单端先行曝光且缺少 `latest.json` 时阻断全部旧版本更新的问题：改为先创建 Draft Release 汇聚双端产物，再生成并上传 `latest.json`，最后原子切换为正式版。
   - 更新清单生成器（`scripts/generate-latest-json.mjs`）改用 Release ID 与资产 API 拉取 `.sig` 并生成规范 Tag 下载 URL，彻底规避 Draft 阶段的 `untagged-*` 链接问题。
@@ -58,11 +64,11 @@
 ├── .github/workflows/  # GitHub Actions 自动构建与 Release 发布工作流
 ├── scripts/            # macOS 本地快速覆盖升级脚本 (upgrade-mac.sh)
 ├── src/                # Vue 3 + TypeScript + Pinia 前端源码
-│   ├── core/           # 日期计算、时间与文档语法解析、Markdown 导出及单元测试
+│   ├── core/           # 日期计算、时间/备忘与跨周目标语法解析、Markdown 导出及单元测试
 │   ├── services/       # Tauri 命令调用与浏览器 LocalStorage 预览适配层
-│   ├── stores/         # Pinia 多周状态管理、更新状态与集成测试
+│   ├── stores/         # Pinia 多周与跨周目标状态管理、同步/更新状态及集成测试
 │   ├── composables/    # 指针拖拽排序等前端交互组合式函数
-│   ├── components/     # 周/日视图、文档式行内编辑器、导出与设置弹窗
+│   ├── components/     # 左侧手账书脊、跨周目标与归档抽屉、悬浮快捕岛、周/日视图与弹窗
 │   └── styles/         # 设计令牌与基础样式
 ├── src-tauri/          # Tauri 2.x Rust 后端（SQLite 仓储、导出服务、自动更新配置与多平台图标）
 ├── docs/               # 设计文档与迭代规格说明（含 docs/specs/）
@@ -101,4 +107,4 @@ npm run upgrade:mac   # 编译并原地覆盖 /Applications/本地日程.app
 ### 4. Windows x64 构建与自动发布
 
 - 本地调试构建：需安装 Rust MSVC 工具链、Visual Studio C++ Build Tools 与 WebView2，执行 `npm run build:windows` 生成简体中文 `currentUser` 模式 NSIS 安装包。
-- 自动发版：在 GitHub 仓库 Secrets 中配置 `GOOGLE_OAUTH_CLIENT_ID`、`GOOGLE_OAUTH_CLIENT_SECRET` 与 `TAURI_SIGNING_PRIVATE_KEY` 后，推送 `v*` 标签（如 `git tag v0.6.0 && git push origin v0.6.0`）触发 `.github/workflows/release.yml` 并行打包 macOS 与 Windows 产物及签名清单 `latest.json`。
+- 自动发版：在 GitHub 仓库 Secrets 中配置 `GOOGLE_OAUTH_CLIENT_ID`、`GOOGLE_OAUTH_CLIENT_SECRET` 与 `TAURI_SIGNING_PRIVATE_KEY` 后，推送 `v*` 标签（如 `git tag v0.7.0 && git push origin v0.7.0`）触发 `.github/workflows/release.yml` 并行打包 macOS 与 Windows 产物及签名清单 `latest.json`。
