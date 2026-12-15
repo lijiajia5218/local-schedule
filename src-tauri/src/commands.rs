@@ -7,7 +7,8 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::core_schedule::{
     AppSettings, BackupPayload, DailyMemo, DailyTask, DayBundle, FirstSyncProbeResult,
-    FirstSyncStrategy, SyncResultSummary, SyncStatusSnapshot, WeekBundle, WeeklyFocus,
+    FirstSyncStrategy, PersistentGoal, SyncResultSummary, SyncStatusSnapshot, WeekBundle,
+    WeeklyFocus,
 };
 use crate::data_store::DataStore;
 use crate::export_service::{write_json_backup, write_week_markdown};
@@ -172,6 +173,106 @@ pub fn delete_memo(
 }
 
 #[tauri::command]
+pub fn list_persistent_goals(
+    state: StoreState<'_>,
+    status: Option<String>,
+) -> Result<Vec<PersistentGoal>, String> {
+    let store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
+    store.list_persistent_goals(status.as_deref())
+}
+
+#[tauri::command]
+pub fn upsert_persistent_goal(
+    state: StoreState<'_>,
+    sync_engine: SyncEngineState<'_>,
+    id: Option<String>,
+    title: String,
+    current_step: Option<i64>,
+    total_steps: Option<i64>,
+    target_text: Option<String>,
+    note: Option<String>,
+    status: Option<String>,
+    sort_order: Option<i64>,
+    started_at: Option<String>,
+) -> Result<PersistentGoal, String> {
+    let saved = {
+        let mut store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
+        store.upsert_persistent_goal(
+            id,
+            title,
+            current_step,
+            total_steps,
+            target_text,
+            note,
+            status,
+            sort_order,
+            started_at,
+        )?
+    };
+    sync_engine.notify_local_change();
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn transition_goal_status(
+    state: StoreState<'_>,
+    sync_engine: SyncEngineState<'_>,
+    id: String,
+    status: String,
+) -> Result<PersistentGoal, String> {
+    let saved = {
+        let mut store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
+        store.transition_goal_status(&id, &status)?
+    };
+    sync_engine.notify_local_change();
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn reorder_persistent_goals(
+    state: StoreState<'_>,
+    sync_engine: SyncEngineState<'_>,
+    ordered_ids: Vec<String>,
+) -> Result<(), String> {
+    {
+        let mut store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
+        store.reorder_persistent_goals(ordered_ids)?;
+    }
+    sync_engine.notify_local_change();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_persistent_goal(
+    state: StoreState<'_>,
+    sync_engine: SyncEngineState<'_>,
+    id: String,
+) -> Result<(), String> {
+    {
+        let mut store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
+        store.delete_persistent_goal(&id)?;
+    }
+    sync_engine.notify_local_change();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn move_task_to_date(
+    state: StoreState<'_>,
+    sync_engine: SyncEngineState<'_>,
+    id: String,
+    target_date: String,
+    target_sort_order: Option<i64>,
+) -> Result<DailyTask, String> {
+    let saved = {
+        let mut store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
+        store.move_task_to_date(&id, target_date, target_sort_order)?
+    };
+    sync_engine.notify_local_change();
+    Ok(saved)
+}
+
+#[tauri::command]
 pub fn get_settings(state: StoreState<'_>) -> Result<AppSettings, String> {
     let store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
     store.get_settings()
@@ -224,7 +325,8 @@ pub fn send_test_notification(app: AppHandle) -> Result<(), String> {
 pub fn export_week_markdown(state: StoreState<'_>, week_start: String) -> Result<String, String> {
     let store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
     let week = store.get_week(&week_start)?;
-    write_week_markdown(&store.exports_dir(), &week)
+    let active_goals = store.list_persistent_goals(Some("active"))?;
+    write_week_markdown(&store.exports_dir(), &week, &active_goals)
 }
 
 #[tauri::command]

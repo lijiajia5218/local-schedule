@@ -9,5 +9,4 @@ src-tauri/gen/
 *.local
 .env.local
 src-tauri/.oauth.local.json
-doc/
 temp/

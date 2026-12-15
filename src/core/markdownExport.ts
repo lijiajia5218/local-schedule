@@ -1,14 +1,33 @@
 import { formatMonthDayLabel, getWeekDates } from '@/core/dateUtils';
-import type { WeekBundle } from '@/types/schedule';
+import type { PersistentGoal, WeekBundle } from '@/types/schedule';
 
 /**
  * Generates structured weekly Markdown (Section 6.4),
- * covering Weekly Focus items and all 7 days (Mon-Sun).
+ * covering active Persistent Goals, Weekly Focus items, and all 7 days (Mon-Sun).
  */
-export function generateWeekMarkdown(week: WeekBundle): string {
+export function generateWeekMarkdown(
+  week: WeekBundle,
+  activeGoals: PersistentGoal[] = []
+): string {
   const lines: string[] = [];
   lines.push(`# ${week.weekStart} 所在周`);
   lines.push('');
+
+  if (activeGoals.length > 0) {
+    lines.push('## 跨周目标（进行中）');
+    for (const goal of activeGoals) {
+      const progress =
+        goal.currentStep != null && goal.totalSteps != null
+          ? ` [${goal.currentStep}/${goal.totalSteps}]`
+          : '';
+      const target = goal.targetText ? `（${goal.targetText}）` : '';
+      const trimmedNote = goal.note?.trim() ?? '';
+      const note = trimmedNote ? ` — ${trimmedNote}` : '';
+      lines.push(`- [ ] ${goal.title}${progress}${target}${note}`);
+    }
+    lines.push('');
+  }
+
   lines.push('## 周重点待办');
 
   if (week.focuses.length === 0) {

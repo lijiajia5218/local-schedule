@@ -2,8 +2,7 @@
 import { computed, nextTick, ref } from 'vue';
 import { Bell, Trash2 } from 'lucide-vue-next';
 import { useDragReorder } from '@/composables/useDragReorder';
-import type { WeekDayMeta } from '@/core/dateUtils';
-import { applyMemoBulletToInput } from '@/core/memoInputHelper';
+import { weekStartOf, type WeekDayMeta } from '@/core/dateUtils';
 import {
   classifyQuickLine,
   formatDailyMemoLine,
@@ -22,20 +21,21 @@ const props = defineProps<{
 const store = useScheduleStore();
 
 const memos = computed(() => store.memosForDate(props.day.date));
+const isFocused = computed(
+  () => store.focusedDateForWeek(weekStartOf(props.day.date)) === props.day.date
+);
 const memoListRef = ref<HTMLUListElement | null>(null);
 
 const isQuickTyping = ref(false);
 const quickDraft = ref('');
 const quickError = ref('');
 const quickInputRef = ref<HTMLInputElement | null>(null);
-const isQuickComposing = ref(false);
 
 const editingMemoId = ref<string | null>(null);
 const editMemoOriginalDraft = ref('');
 const editMemoDraft = ref('');
 const editMemoError = ref('');
 const editInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
-const isEditComposing = ref(false);
 
 const { draggingId, dropIndicator, onRowPointerDown } = useDragReorder({
   getItemIds: () => memos.value.map((m) => m.id),
@@ -59,8 +59,9 @@ function resolveEditInput(): HTMLInputElement | null {
 
 async function handleBlankClick(): Promise<void> {
   if (editingMemoId.value) return;
+  if (!isFocused.value) return;
   isQuickTyping.value = true;
-  quickDraft.value = '· ';
+  quickDraft.value = '- ';
   quickError.value = '';
   await nextTick();
   focusElAtEnd(quickInputRef.value);
@@ -70,23 +71,10 @@ function closeQuickInput(): void {
   isQuickTyping.value = false;
   quickDraft.value = '';
   quickError.value = '';
-  isQuickComposing.value = false;
 }
 
-function handleQuickInput(e: Event): void {
+function handleQuickInput(): void {
   quickError.value = '';
-  const inputEvent = e as InputEvent;
-  if (isQuickComposing.value || inputEvent.isComposing) return;
-  applyMemoBulletToInput(quickInputRef.value, quickDraft.value, (next) => {
-    quickDraft.value = next;
-  });
-}
-
-function handleQuickCompositionEnd(): void {
-  isQuickComposing.value = false;
-  applyMemoBulletToInput(quickInputRef.value, quickDraft.value, (next) => {
-    quickDraft.value = next;
-  });
 }
 
 async function commitQuickInput(keepOpen: boolean): Promise<void> {
@@ -128,7 +116,7 @@ async function commitQuickInput(keepOpen: boolean): Promise<void> {
 
   quickError.value = '';
   if (keepOpen) {
-    quickDraft.value = '· ';
+    quickDraft.value = '- ';
     await nextTick();
     focusElAtEnd(quickInputRef.value);
   } else {
@@ -161,23 +149,10 @@ function cancelEditMemo(): void {
   editMemoOriginalDraft.value = '';
   editMemoDraft.value = '';
   editMemoError.value = '';
-  isEditComposing.value = false;
 }
 
-function handleEditInput(e: Event): void {
+function handleEditInput(): void {
   editMemoError.value = '';
-  const inputEvent = e as InputEvent;
-  if (isEditComposing.value || inputEvent.isComposing) return;
-  applyMemoBulletToInput(resolveEditInput(), editMemoDraft.value, (next) => {
-    editMemoDraft.value = next;
-  });
-}
-
-function handleEditCompositionEnd(): void {
-  isEditComposing.value = false;
-  applyMemoBulletToInput(resolveEditInput(), editMemoDraft.value, (next) => {
-    editMemoDraft.value = next;
-  });
 }
 
 async function handleEditEnter(memo: DailyMemo): Promise<void> {
@@ -236,9 +211,7 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
     :class="{
       'is-today': day.isToday,
       'is-weekend': day.isWeekend,
-      'is-last-col': props.isLastCol ?? colIndex === 6,
     }"
-    :style="{ gridColumn: colIndex + 1, gridRow: 3 }"
     @click="handleBlankClick()"
   >
     <ul v-if="memos.length > 0" ref="memoListRef" class="memo-list">
@@ -263,10 +236,8 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
             type="text"
             class="doc-line-input"
             :class="{ 'has-error': Boolean(editMemoError) }"
-            placeholder="· 备忘内容"
-            @compositionstart="isEditComposing = true"
-            @compositionend="handleEditCompositionEnd()"
-            @input="handleEditInput($event)"
+            placeholder="- 备忘内容"
+            @input="handleEditInput()"
             @keydown.enter.prevent="handleEditEnter(memo)"
             @keydown.esc.stop="cancelEditMemo()"
             @blur="handleEditBlur(memo)"
@@ -309,10 +280,8 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
         type="text"
         class="doc-line-input"
         :class="{ 'has-error': Boolean(quickError) }"
-        placeholder="· 备忘内容"
-        @compositionstart="isQuickComposing = true"
-        @compositionend="handleQuickCompositionEnd()"
-        @input="handleQuickInput($event)"
+        placeholder="- 备忘内容"
+        @input="handleQuickInput()"
         @keydown.enter.prevent="handleQuickEnter()"
         @keydown.esc.stop="closeQuickInput()"
         @blur="handleQuickBlur()"
@@ -321,34 +290,22 @@ async function handleEditBlur(memo: DailyMemo): Promise<void> {
     </div>
 
     <div v-else class="blank-affordance">
-      <span>· </span>
+      <span>- </span>
     </div>
   </div>
 </template>
 
 <style scoped>
 .memo-cell {
+  min-height: 58px;
   min-width: 0;
-  padding: 9px 10px 10px;
+  padding: 8px 10px 10px;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  background: var(--bg-surface-memo);
-  border-right: 1px solid var(--border-subtle);
+  background: rgba(247, 245, 240, 0.55);
   cursor: text;
   transition: background-color 0.14s ease;
-}
-
-.memo-cell.is-last-col {
-  border-right: none;
-}
-
-.memo-cell.is-weekend {
-  background: var(--bg-weekend);
-}
-
-.memo-cell.is-today {
-  background: var(--bg-today);
 }
 
 .memo-list {

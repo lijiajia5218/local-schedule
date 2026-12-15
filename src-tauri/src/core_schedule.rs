@@ -43,6 +43,51 @@ pub struct DailyMemo {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistentGoal {
+    pub id: String,
+    pub title: String,
+    pub current_step: Option<i64>,
+    pub total_steps: Option<i64>,
+    pub target_text: Option<String>,
+    #[serde(default)]
+    pub note: String,
+    pub status: String,
+    pub sort_order: i64,
+    pub started_at: String,
+    pub closed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub fn validate_goal_status(status: &str) -> Result<(), String> {
+    match status {
+        "active" | "paused" | "done" | "dropped" => Ok(()),
+        _ => Err(format!("无效目标状态: {}", status)),
+    }
+}
+
+pub fn validate_goal_steps(
+    current_step: Option<i64>,
+    total_steps: Option<i64>,
+) -> Result<(Option<i64>, Option<i64>), String> {
+    match (current_step, total_steps) {
+        (None, None) => Ok((None, None)),
+        (Some(_), None) => Err("设置当前进度时必须同时指定总步数".to_string()),
+        (cur_opt, Some(total)) => {
+            if total < 1 {
+                return Err("目标总步数必须大于等于 1".to_string());
+            }
+            let cur = cur_opt.unwrap_or(0);
+            if cur < 0 || cur > total {
+                return Err(format!("当前进度({})必须在 0 至 {} 之间", cur, total));
+            }
+            Ok((Some(cur), Some(total)))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeekBundle {
@@ -80,6 +125,8 @@ pub struct BackupPayload {
     pub weekly_focus: Vec<WeeklyFocus>,
     pub daily_task: Vec<DailyTask>,
     pub daily_memo: Vec<DailyMemo>,
+    #[serde(default)]
+    pub persistent_goals: Vec<PersistentGoal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,6 +171,8 @@ pub struct SyncSnapshotV1 {
     pub daily_task: Vec<DailyTask>,
     #[serde(default)]
     pub daily_memo: Vec<DailyMemo>,
+    #[serde(default)]
+    pub persistent_goals: Vec<PersistentGoal>,
     #[serde(default)]
     pub tombstones: Vec<SyncTombstone>,
     #[serde(default)]
@@ -185,11 +234,13 @@ pub struct SyncEntityCounts {
     pub weekly_focus: usize,
     pub daily_task: usize,
     pub daily_memo: usize,
+    #[serde(default)]
+    pub persistent_goal: usize,
 }
 
 impl SyncEntityCounts {
     pub fn total(&self) -> usize {
-        self.weekly_focus + self.daily_task + self.daily_memo
+        self.weekly_focus + self.daily_task + self.daily_memo + self.persistent_goal
     }
 }
 

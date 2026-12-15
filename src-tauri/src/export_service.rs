@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, NaiveDate, Weekday};
 
-use crate::core_schedule::{BackupPayload, WeekBundle};
+use crate::core_schedule::{BackupPayload, PersistentGoal, WeekBundle};
 
 fn weekday_cn(wd: Weekday) -> &'static str {
     match wd {
@@ -17,12 +17,38 @@ fn weekday_cn(wd: Weekday) -> &'static str {
     }
 }
 
-pub fn render_week_markdown(week: &WeekBundle) -> Result<String, String> {
+pub fn render_week_markdown(
+    week: &WeekBundle,
+    active_goals: &[PersistentGoal],
+) -> Result<String, String> {
     let start_date = NaiveDate::parse_from_str(&week.week_start, "%Y-%m-%d")
         .map_err(|_| format!("无效周起点日期: {}", week.week_start))?;
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("# {} 所在周", week.week_start));
+
+    if !active_goals.is_empty() {
+        lines.push(String::new());
+        lines.push("## 跨周目标（进行中）".to_string());
+        for goal in active_goals {
+            let progress = match (goal.current_step, goal.total_steps) {
+                (Some(c), Some(t)) => format!(" [{}/{}]", c, t),
+                _ => String::new(),
+            };
+            let target = goal
+                .target_text
+                .as_ref()
+                .map(|t| format!("（{}）", t))
+                .unwrap_or_default();
+            let note = if goal.note.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", goal.note.trim())
+            };
+            lines.push(format!("- [ ] {}{}{}{}", goal.title, progress, target, note));
+        }
+    }
+
     lines.push(String::new());
     lines.push("## 周重点待办".to_string());
 
@@ -91,9 +117,13 @@ pub fn render_week_markdown(week: &WeekBundle) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-pub fn write_week_markdown(exports_dir: &PathBuf, week: &WeekBundle) -> Result<String, String> {
+pub fn write_week_markdown(
+    exports_dir: &PathBuf,
+    week: &WeekBundle,
+    active_goals: &[PersistentGoal],
+) -> Result<String, String> {
     fs::create_dir_all(exports_dir).map_err(|e| format!("创建导出目录失败: {}", e))?;
-    let content = render_week_markdown(week)?;
+    let content = render_week_markdown(week, active_goals)?;
     let target_path = exports_dir.join(format!("{}.md", week.week_start));
     fs::write(&target_path, content.as_bytes())
         .map_err(|e| format!("写入 Markdown 文件失败: {}", e))?;
@@ -166,10 +196,11 @@ mod tests {
         }
         let payload = BackupPayload {
             exported_at: "2026-12-03T00:00:00Z".to_string(),
-            schema_version: 4,
+            schema_version: 5,
             weekly_focus: vec![],
             daily_task: vec![],
             daily_memo: vec![],
+            persistent_goals: vec![],
         };
         let written = write_pre_sync_backup(&dir, &payload).unwrap();
         assert!(Path::new(&written).exists());

@@ -205,7 +205,7 @@ async function confirmRestore(): Promise<void> {
         <div class="backup-block">
           <div class="block-info">
             <h3>导出全量 JSON 备份</h3>
-            <p>完整导出周重点待办、日时间段任务、日备忘三张业务表，用于迁移与容灾。</p>
+            <p>完整导出周重点待办、日时间段任务、日备忘与跨周目标四张业务表，用于迁移与容灾。</p>
           </div>
           <button
             type="button"
@@ -249,7 +249,8 @@ async function confirmRestore(): Promise<void> {
             <p class="warn-detail tabular-nums">
               包含 {{ pendingRestorePayload.weeklyFocus.length }} 条周重点、
               {{ pendingRestorePayload.dailyTask.length }} 条日任务、
-              {{ pendingRestorePayload.dailyMemo.length }} 条日备忘。当前全部数据将被替换。
+              {{ pendingRestorePayload.dailyMemo.length }} 条日备忘、
+              {{ pendingRestorePayload.persistentGoals?.length ?? 0 }} 条跨周目标。当前全部数据将被替换。
               <template v-if="sync.isSignedIn">
                 <strong>已开启 Google 云盘同步：恢复后将在下次同步时以恢复结果更新云端。</strong>
               </template>

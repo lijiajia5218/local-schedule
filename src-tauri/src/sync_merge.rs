@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashSet};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::core_schedule::{
-    DailyMemo, DailyTask, SyncSnapshotV1, SyncTombstone, SyncedSettings, WeeklyFocus,
+    DailyMemo, DailyTask, PersistentGoal, SyncSnapshotV1, SyncTombstone, SyncedSettings,
+    WeeklyFocus,
 };
 
 const TOMBSTONE_TTL_DAYS: i64 = 90;
@@ -222,16 +223,19 @@ fn split_tombstones(
     BTreeMap<String, SyncTombstone>,
     BTreeMap<String, SyncTombstone>,
     BTreeMap<String, SyncTombstone>,
+    BTreeMap<String, SyncTombstone>,
 ) {
     let mut focus: BTreeMap<String, SyncTombstone> = BTreeMap::new();
     let mut task: BTreeMap<String, SyncTombstone> = BTreeMap::new();
     let mut memo: BTreeMap<String, SyncTombstone> = BTreeMap::new();
+    let mut goal: BTreeMap<String, SyncTombstone> = BTreeMap::new();
 
     for t in tombstones {
         let target = match t.entity_type.as_str() {
             "focus" => Some(&mut focus),
             "task" => Some(&mut task),
             "memo" => Some(&mut memo),
+            "goal" => Some(&mut goal),
             _ => None,
         };
         if let Some(map) = target {
@@ -247,7 +251,7 @@ fn split_tombstones(
         }
     }
 
-    (focus, task, memo)
+    (focus, task, memo, goal)
 }
 
 fn merge_settings(
@@ -299,8 +303,8 @@ pub fn merge_snapshots(
     remote: &SyncSnapshotV1,
     now_utc: DateTime<Utc>,
 ) -> MergeOutput {
-    let (local_ft, local_tt, local_mt) = split_tombstones(&local.tombstones);
-    let (remote_ft, remote_tt, remote_mt) = split_tombstones(&remote.tombstones);
+    let (local_ft, local_tt, local_mt, local_gt) = split_tombstones(&local.tombstones);
+    let (remote_ft, remote_tt, remote_mt, remote_gt) = split_tombstones(&remote.tombstones);
 
     let (mut weekly_focus, mut ft_out, f_applied, _) = merge_record_maps(
         "focus",
@@ -357,10 +361,29 @@ pub fn merge_snapshots(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let (mut persistent_goals, mut gt_out, g_applied, _) = merge_record_maps(
+        "goal",
+        &local.persistent_goals,
+        &remote.persistent_goals,
+        &local_gt,
+        &remote_gt,
+        now_utc,
+        |g: &PersistentGoal| g.id.as_str(),
+        |g: &PersistentGoal| g.updated_at.as_str(),
+        |l, r| l != r,
+    );
+    persistent_goals.sort_by(|a, b| {
+        a.status
+            .cmp(&b.status)
+            .then_with(|| a.sort_order.cmp(&b.sort_order))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
     let mut tombstones = Vec::new();
     tombstones.append(&mut ft_out);
     tombstones.append(&mut tt_out);
     tombstones.append(&mut mt_out);
+    tombstones.append(&mut gt_out);
     tombstones = canonical_tombstones(&tombstones);
 
     let (synced_settings, settings_applied) = merge_settings(
@@ -368,7 +391,8 @@ pub fn merge_snapshots(
         remote.synced_settings.as_ref(),
     );
 
-    let applied_remote_count = f_applied + t_applied + m_applied + usize::from(settings_applied);
+    let applied_remote_count =
+        f_applied + t_applied + m_applied + g_applied + usize::from(settings_applied);
 
     // Check if merged content differs from remote content so we know whether to push
     let mut remote_focus_sorted = remote.weekly_focus.clone();
@@ -393,10 +417,18 @@ pub fn merge_snapshots(
             .then_with(|| a.sort_order.cmp(&b.sort_order))
             .then_with(|| a.id.cmp(&b.id))
     });
+    let mut remote_goal_sorted = remote.persistent_goals.clone();
+    remote_goal_sorted.sort_by(|a, b| {
+        a.status
+            .cmp(&b.status)
+            .then_with(|| a.sort_order.cmp(&b.sort_order))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let need_push = weekly_focus != remote_focus_sorted
         || daily_task != remote_task_sorted
         || daily_memo != remote_memo_sorted
+        || persistent_goals != remote_goal_sorted
         || tombstones != canonical_tombstones(&remote.tombstones)
         || synced_settings != remote.synced_settings;
 
@@ -404,7 +436,7 @@ pub fn merge_snapshots(
 
     let snapshot = SyncSnapshotV1 {
         format_version: 1,
-        schema_version: 4,
+        schema_version: 5,
         revision: next_revision,
         exported_at: now_utc.to_rfc3339(),
         device_id: local.device_id.clone(),
@@ -412,6 +444,7 @@ pub fn merge_snapshots(
         weekly_focus,
         daily_task,
         daily_memo,
+        persistent_goals,
         tombstones,
         synced_settings,
     };
@@ -431,7 +464,7 @@ mod tests {
     fn empty_snapshot(device_id: &str, revision: i64) -> SyncSnapshotV1 {
         SyncSnapshotV1 {
             format_version: 1,
-            schema_version: 4,
+            schema_version: 5,
             revision,
             exported_at: "2026-12-01T00:00:00Z".to_string(),
             device_id: device_id.to_string(),
@@ -439,6 +472,7 @@ mod tests {
             weekly_focus: vec![],
             daily_task: vec![],
             daily_memo: vec![],
+            persistent_goals: vec![],
             tombstones: vec![],
             synced_settings: None,
         }

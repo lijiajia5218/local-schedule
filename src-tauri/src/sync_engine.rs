@@ -99,7 +99,7 @@ fn resolve_login_error_status(err: &AuthError, has_bound: bool, prev_status: &st
 fn empty_remote_snapshot(device_id: &str, device_name: &str) -> SyncSnapshotV1 {
     SyncSnapshotV1 {
         format_version: 1,
-        schema_version: 4,
+        schema_version: 5,
         revision: 0,
         exported_at: Utc::now().to_rfc3339(),
         device_id: device_id.to_string(),
@@ -107,6 +107,7 @@ fn empty_remote_snapshot(device_id: &str, device_name: &str) -> SyncSnapshotV1 {
         weekly_focus: vec![],
         daily_task: vec![],
         daily_memo: vec![],
+        persistent_goals: vec![],
         tombstones: vec![],
         synced_settings: None,
     }
@@ -520,6 +521,7 @@ impl SyncEngine {
                     weekly_focus: snap.weekly_focus.len(),
                     daily_task: snap.daily_task.len(),
                     daily_memo: snap.daily_memo.len(),
+                    persistent_goal: snap.persistent_goals.len(),
                 };
                 let has_data = counts.total() > 0 || !snap.tombstones.is_empty();
                 (Some(counts), meta.modified_time, has_data)
@@ -608,7 +610,8 @@ impl SyncEngine {
                         Some((meta, remote_snap)) => {
                             let applied = remote_snap.weekly_focus.len()
                                 + remote_snap.daily_task.len()
-                                + remote_snap.daily_memo.len();
+                                + remote_snap.daily_memo.len()
+                                + remote_snap.persistent_goals.len();
                             let memo_ids: Vec<String> = remote_snap
                                 .daily_memo
                                 .iter()

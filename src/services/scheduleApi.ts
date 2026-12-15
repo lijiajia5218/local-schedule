@@ -8,6 +8,9 @@ import type {
   DailyMemo,
   DailyTask,
   DayBundle,
+  GoalStatus,
+  PersistentGoal,
+  UpsertPersistentGoalInput,
   WeekBundle,
   WeeklyFocus,
 } from '@/types/schedule';
@@ -23,6 +26,7 @@ interface LocalDbSchema {
   weeklyFocus: WeeklyFocus[];
   dailyTask: DailyTask[];
   dailyMemo: DailyMemo[];
+  persistentGoals: PersistentGoal[];
 }
 
 function createUuid(): string {
@@ -311,6 +315,36 @@ function buildSeedData(): LocalDbSchema {
         updatedAt: now,
       },
     ],
+    persistentGoals: [
+      {
+        id: createUuid(),
+        title: '完成 0.7.0 杂志级排版与交互重构',
+        note: '聚焦左侧编辑书脊、跨周目标与 60fps 弹性焦点列',
+        targetText: '本月底前',
+        currentStep: 2,
+        totalSteps: 4,
+        status: 'active',
+        sortOrder: 0,
+        startedAt: now,
+        createdAt: now,
+        updatedAt: now,
+        closedAt: null,
+      },
+      {
+        id: createUuid(),
+        title: '每周两次晚间力量训练与拉伸',
+        note: '',
+        targetText: '持续保持',
+        currentStep: null,
+        totalSteps: null,
+        status: 'active',
+        sortOrder: 1,
+        startedAt: now,
+        createdAt: now,
+        updatedAt: now,
+        closedAt: null,
+      },
+    ],
   };
 }
 
@@ -337,10 +371,27 @@ function readLocalDb(): LocalDbSchema {
       reminderTime: typeof m.reminderTime === 'string' && m.reminderTime ? m.reminderTime : null,
       sortOrder: typeof m.sortOrder === 'number' ? m.sortOrder : idx,
     }));
+    const rawGoals = Array.isArray(parsed.persistentGoals) ? parsed.persistentGoals : [];
+    const normalizedGoals: PersistentGoal[] = rawGoals.map((g, idx) => {
+      const legacy = g as PersistentGoal & { targetLabel?: string | null };
+      const rawTarget = legacy.targetText ?? legacy.targetLabel;
+      return {
+        ...g,
+        note: typeof g.note === 'string' ? g.note.trim() : '',
+        targetText: typeof rawTarget === 'string' && rawTarget.trim() ? rawTarget.trim() : null,
+        currentStep: typeof g.currentStep === 'number' ? g.currentStep : null,
+        totalSteps: typeof g.totalSteps === 'number' ? g.totalSteps : null,
+        status: g.status ?? 'active',
+        sortOrder: typeof g.sortOrder === 'number' ? g.sortOrder : idx,
+        startedAt: typeof g.startedAt === 'string' && g.startedAt ? g.startedAt : g.createdAt,
+        closedAt: typeof g.closedAt === 'string' ? g.closedAt : null,
+      };
+    });
     return {
       weeklyFocus: Array.isArray(parsed.weeklyFocus) ? parsed.weeklyFocus : [],
       dailyTask: normalizedTasks,
       dailyMemo: normalizedMemos,
+      persistentGoals: normalizedGoals,
     };
   } catch {
     const seed = buildSeedData();
@@ -360,7 +411,7 @@ function defaultLocalSettings(dataDir = '~/Documents/本地日程'): AppSettings
     dataDir,
     dbPath: `${dataDir}/data.sqlite`,
     exportsDir: `${dataDir}/exports`,
-    schemaVersion: 4,
+    schemaVersion: 5,
     reminderLeadMinutes: 10,
     closeToTray: true,
   };
@@ -623,7 +674,7 @@ export const scheduleApi = {
     return created;
   },
 
-  async reorderItems(kind: 'focus' | 'task' | 'memo', orderedIds: string[]): Promise<void> {
+  async reorderItems(kind: 'focus' | 'task' | 'memo' | 'goal', orderedIds: string[]): Promise<void> {
     if (orderedIds.length === 0) return;
     if (isTauriRuntime()) {
       return invoke<void>('reorder_items', { kind, orderedIds });
@@ -632,7 +683,13 @@ export const scheduleApi = {
     const now = new Date().toISOString();
     const orderMap = new Map(orderedIds.map((id, idx) => [id, idx]));
     const list =
-      kind === 'focus' ? db.weeklyFocus : kind === 'task' ? db.dailyTask : db.dailyMemo;
+      kind === 'focus'
+        ? db.weeklyFocus
+        : kind === 'task'
+          ? db.dailyTask
+          : kind === 'memo'
+            ? db.dailyMemo
+            : db.persistentGoals;
     for (const item of list) {
       const nextOrder = orderMap.get(item.id);
       if (nextOrder !== undefined) {
@@ -640,6 +697,182 @@ export const scheduleApi = {
         item.updatedAt = now;
       }
     }
+    writeLocalDb(db);
+  },
+
+  async moveTaskToDate(id: string, targetDate: string, targetSortOrder?: number): Promise<DailyTask> {
+    if (isTauriRuntime()) {
+      return invoke<DailyTask>('move_task_to_date', {
+        id,
+        targetDate,
+        targetSortOrder: targetSortOrder ?? null,
+      });
+    }
+    const db = readLocalDb();
+    const idx = db.dailyTask.findIndex((t) => t.id === id);
+    if (idx === -1) throw new Error('待办事项不存在');
+    const current = db.dailyTask[idx];
+    const now = new Date().toISOString();
+
+    let orderVal = targetSortOrder;
+    if (orderVal === undefined) {
+      const siblings = db.dailyTask
+        .filter((t) => t.taskDate === targetDate && t.id !== id)
+        .sort(
+          (a, b) =>
+            a.sortOrder - b.sortOrder ||
+            a.startTime.localeCompare(b.startTime) ||
+            a.endTime.localeCompare(b.endTime)
+        );
+      const insertIdx = siblings.findIndex((t) => t.startTime > current.startTime);
+      orderVal = insertIdx === -1 ? siblings.length : insertIdx;
+      siblings.forEach((sib, i) => {
+        sib.sortOrder = i >= (orderVal as number) ? i + 1 : i;
+      });
+    }
+
+    const updated: DailyTask = {
+      ...current,
+      taskDate: targetDate,
+      sortOrder: orderVal,
+      updatedAt: now,
+    };
+    db.dailyTask[idx] = updated;
+    writeLocalDb(db);
+    return updated;
+  },
+
+  async listPersistentGoals(status?: GoalStatus): Promise<PersistentGoal[]> {
+    if (isTauriRuntime()) {
+      return invoke<PersistentGoal[]>('list_persistent_goals', {
+        status: status ?? null,
+      });
+    }
+    const db = readLocalDb();
+    return db.persistentGoals
+      .filter((g) => !status || g.status === status)
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt));
+  },
+
+  async upsertPersistentGoal(input: UpsertPersistentGoalInput): Promise<PersistentGoal> {
+    if (isTauriRuntime()) {
+      return invoke<PersistentGoal>('upsert_persistent_goal', {
+        id: input.id ?? null,
+        title: input.title,
+        currentStep: input.currentStep ?? null,
+        totalSteps: input.totalSteps ?? null,
+        targetText: input.targetText ?? null,
+        note: input.note ?? null,
+        status: input.status ?? null,
+        sortOrder: input.sortOrder ?? null,
+        startedAt: input.startedAt ?? null,
+      });
+    }
+
+    const title = input.title.trim();
+    if (!title) throw new Error('跨周目标标题不能为空');
+    if ((input.currentStep == null) !== (input.totalSteps == null)) {
+      throw new Error('进度计数需同时提供当前步数与总步数');
+    }
+    if (input.totalSteps != null && input.currentStep != null) {
+      if (input.totalSteps < 1 || input.totalSteps > 99) {
+        throw new Error('总步数需在 1 至 99 之间');
+      }
+      if (input.currentStep < 0 || input.currentStep > input.totalSteps) {
+        throw new Error('当前步数需在 0 至总步数之间');
+      }
+    }
+
+    const db = readLocalDb();
+    const now = new Date().toISOString();
+    const note = input.note?.trim() ?? '';
+    const targetText = input.targetText?.trim() || null;
+    const existingIdx = input.id ? db.persistentGoals.findIndex((g) => g.id === input.id) : -1;
+
+    if (existingIdx !== -1) {
+      const prev = db.persistentGoals[existingIdx];
+      const nextStatus: GoalStatus = input.status ?? prev.status;
+      const nextClosedAt =
+        nextStatus === 'done' || nextStatus === 'dropped'
+          ? prev.closedAt ?? now
+          : null;
+      const updated: PersistentGoal = {
+        ...prev,
+        title,
+        note,
+        targetText,
+        currentStep: input.currentStep ?? null,
+        totalSteps: input.totalSteps ?? null,
+        status: nextStatus,
+        sortOrder: input.sortOrder ?? prev.sortOrder,
+        startedAt: input.startedAt ?? prev.startedAt,
+        updatedAt: now,
+        closedAt: nextClosedAt,
+      };
+      db.persistentGoals[existingIdx] = updated;
+      writeLocalDb(db);
+      return updated;
+    }
+
+    const status: GoalStatus = input.status ?? 'active';
+    const maxOrder = db.persistentGoals
+      .filter((g) => g.status === status)
+      .reduce((max, g) => Math.max(max, g.sortOrder), -1);
+
+    const startedAt = input.startedAt?.trim() || now;
+    const created: PersistentGoal = {
+      id: input.id ?? createUuid(),
+      title,
+      note,
+      targetText,
+      currentStep: input.currentStep ?? null,
+      totalSteps: input.totalSteps ?? null,
+      status,
+      sortOrder: input.sortOrder ?? maxOrder + 1,
+      startedAt,
+      createdAt: now,
+      updatedAt: now,
+      closedAt: status === 'done' || status === 'dropped' ? now : null,
+    };
+    db.persistentGoals.push(created);
+    writeLocalDb(db);
+    return created;
+  },
+
+  async transitionGoalStatus(id: string, status: GoalStatus): Promise<PersistentGoal> {
+    if (isTauriRuntime()) {
+      return invoke<PersistentGoal>('transition_goal_status', { id, status });
+    }
+    const db = readLocalDb();
+    const idx = db.persistentGoals.findIndex((g) => g.id === id);
+    if (idx === -1) throw new Error('跨周目标不存在');
+    const now = new Date().toISOString();
+    const prev = db.persistentGoals[idx];
+    const updated: PersistentGoal = {
+      ...prev,
+      status,
+      updatedAt: now,
+      closedAt: status === 'done' || status === 'dropped' ? now : null,
+    };
+    db.persistentGoals[idx] = updated;
+    writeLocalDb(db);
+    return updated;
+  },
+
+  async reorderPersistentGoals(orderedIds: string[]): Promise<void> {
+    if (orderedIds.length === 0) return;
+    if (isTauriRuntime()) {
+      return invoke<void>('reorder_persistent_goals', { orderedIds });
+    }
+    await this.reorderItems('goal', orderedIds);
+  },
+
+  async deletePersistentGoal(id: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke<void>('delete_persistent_goal', { id });
+    }
+    const db = readLocalDb();
+    db.persistentGoals = db.persistentGoals.filter((g) => g.id !== id);
     writeLocalDb(db);
   },
 
@@ -781,8 +1014,11 @@ export const scheduleApi = {
   },
 
   async exportWeekMarkdown(weekStart: string): Promise<{ path?: string; content: string }> {
-    const week = await this.getWeek(weekStart);
-    const content = generateWeekMarkdown(week);
+    const [week, activeGoals] = await Promise.all([
+      this.getWeek(weekStart),
+      this.listPersistentGoals('active'),
+    ]);
+    const content = generateWeekMarkdown(week, activeGoals);
     if (isTauriRuntime()) {
       const path = await invoke<string>('export_week_markdown', { weekStart });
       return { path, content };
@@ -798,10 +1034,11 @@ export const scheduleApi = {
     const db = readLocalDb();
     const payload: BackupPayload = {
       exportedAt: new Date().toISOString(),
-      schemaVersion: 1,
+      schemaVersion: 5,
       weeklyFocus: db.weeklyFocus,
       dailyTask: db.dailyTask,
       dailyMemo: db.dailyMemo,
+      persistentGoals: db.persistentGoals,
     };
     return { payload };
   },
@@ -822,6 +1059,7 @@ export const scheduleApi = {
       weeklyFocus: payload.weeklyFocus,
       dailyTask: payload.dailyTask,
       dailyMemo: payload.dailyMemo,
+      persistentGoals: Array.isArray(payload.persistentGoals) ? payload.persistentGoals : [],
     });
   },
 };

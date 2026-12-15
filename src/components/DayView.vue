@@ -10,7 +10,6 @@ import {
 } from 'lucide-vue-next';
 import { useDragReorder } from '@/composables/useDragReorder';
 import { formatFullDayLabel, isWeekendDate, todayStr } from '@/core/dateUtils';
-import { applyMemoBulletToInput } from '@/core/memoInputHelper';
 import {
   classifyQuickLine,
   formatDailyMemoLine,
@@ -39,7 +38,6 @@ const isTaskInlineOpen = ref(false);
 const taskInlineDraft = ref('');
 const taskInlineError = ref('');
 const taskInlineRef = ref<HTMLInputElement | null>(null);
-const isTaskInlineComposing = ref(false);
 
 const editingTaskId = ref<string | null>(null);
 const editTaskDraft = ref('');
@@ -50,14 +48,12 @@ const isMemoInlineOpen = ref(false);
 const newMemoText = ref('');
 const newMemoError = ref('');
 const memoInlineRef = ref<HTMLInputElement | null>(null);
-const isMemoInlineComposing = ref(false);
 
 const editingMemoId = ref<string | null>(null);
 const editMemoOriginalText = ref('');
 const editMemoText = ref('');
 const editMemoError = ref('');
 const editMemoRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
-const isEditMemoComposing = ref(false);
 
 const {
   draggingId: draggingTaskId,
@@ -107,23 +103,10 @@ function closeTaskInline(): void {
   isTaskInlineOpen.value = false;
   taskInlineDraft.value = '';
   taskInlineError.value = '';
-  isTaskInlineComposing.value = false;
 }
 
-function handleTaskInlineInput(e: Event): void {
+function handleTaskInlineInput(): void {
   taskInlineError.value = '';
-  const inputEvent = e as InputEvent;
-  if (isTaskInlineComposing.value || inputEvent.isComposing) return;
-  applyMemoBulletToInput(taskInlineRef.value, taskInlineDraft.value, (next) => {
-    taskInlineDraft.value = next;
-  });
-}
-
-function handleTaskInlineCompositionEnd(): void {
-  isTaskInlineComposing.value = false;
-  applyMemoBulletToInput(taskInlineRef.value, taskInlineDraft.value, (next) => {
-    taskInlineDraft.value = next;
-  });
 }
 
 async function commitTaskInline(keepOpen: boolean): Promise<void> {
@@ -234,7 +217,7 @@ async function handleEditTaskBlur(task: DailyTask): Promise<void> {
 async function openMemoInline(): Promise<void> {
   if (editingMemoId.value) return;
   isMemoInlineOpen.value = true;
-  newMemoText.value = '· ';
+  newMemoText.value = '- ';
   newMemoError.value = '';
   await nextTick();
   focusElAtEnd(memoInlineRef.value);
@@ -244,23 +227,10 @@ function closeMemoInline(): void {
   isMemoInlineOpen.value = false;
   newMemoText.value = '';
   newMemoError.value = '';
-  isMemoInlineComposing.value = false;
 }
 
-function handleNewMemoInput(e: Event): void {
+function handleNewMemoInput(): void {
   newMemoError.value = '';
-  const inputEvent = e as InputEvent;
-  if (isMemoInlineComposing.value || inputEvent.isComposing) return;
-  applyMemoBulletToInput(memoInlineRef.value, newMemoText.value, (next) => {
-    newMemoText.value = next;
-  });
-}
-
-function handleNewMemoCompositionEnd(): void {
-  isMemoInlineComposing.value = false;
-  applyMemoBulletToInput(memoInlineRef.value, newMemoText.value, (next) => {
-    newMemoText.value = next;
-  });
 }
 
 async function commitNewMemo(keepOpen: boolean): Promise<void> {
@@ -301,7 +271,7 @@ async function commitNewMemo(keepOpen: boolean): Promise<void> {
 
   newMemoError.value = '';
   if (keepOpen) {
-    newMemoText.value = '· ';
+    newMemoText.value = '- ';
     await nextTick();
     focusElAtEnd(memoInlineRef.value);
   } else {
@@ -334,23 +304,10 @@ function cancelEditMemo(): void {
   editMemoOriginalText.value = '';
   editMemoText.value = '';
   editMemoError.value = '';
-  isEditMemoComposing.value = false;
 }
 
-function handleEditMemoInput(e: Event): void {
+function handleEditMemoInput(): void {
   editMemoError.value = '';
-  const inputEvent = e as InputEvent;
-  if (isEditMemoComposing.value || inputEvent.isComposing) return;
-  applyMemoBulletToInput(resolveArrayRef(editMemoRef.value), editMemoText.value, (next) => {
-    editMemoText.value = next;
-  });
-}
-
-function handleEditMemoCompositionEnd(): void {
-  isEditMemoComposing.value = false;
-  applyMemoBulletToInput(resolveArrayRef(editMemoRef.value), editMemoText.value, (next) => {
-    editMemoText.value = next;
-  });
 }
 
 async function handleEditMemoEnter(memo: DailyMemo): Promise<void> {
@@ -530,9 +487,7 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
             class="doc-input"
             :class="{ 'has-error': Boolean(taskInlineError) }"
             placeholder="【】9-10｜周会"
-            @compositionstart="isTaskInlineComposing = true"
-            @compositionend="handleTaskInlineCompositionEnd()"
-            @input="handleTaskInlineInput($event)"
+            @input="handleTaskInlineInput()"
             @keydown.enter.prevent="handleTaskInlineEnter()"
             @keydown.esc.stop="closeTaskInline()"
             @blur="handleTaskInlineBlur()"
@@ -577,10 +532,8 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
                 type="text"
                 class="doc-input"
                 :class="{ 'has-error': Boolean(editMemoError) }"
-                placeholder="· 备忘内容"
-                @compositionstart="isEditMemoComposing = true"
-                @compositionend="handleEditMemoCompositionEnd()"
-                @input="handleEditMemoInput($event)"
+                placeholder="- 备忘内容"
+                @input="handleEditMemoInput()"
                 @keydown.enter.prevent="handleEditMemoEnter(memo)"
                 @keydown.esc.stop="cancelEditMemo()"
                 @blur="handleEditMemoBlur(memo)"
@@ -623,10 +576,8 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
             type="text"
             class="doc-input"
             :class="{ 'has-error': Boolean(newMemoError) }"
-            placeholder="· 备忘内容"
-            @compositionstart="isMemoInlineComposing = true"
-            @compositionend="handleNewMemoCompositionEnd()"
-            @input="handleNewMemoInput($event)"
+            placeholder="- 备忘内容"
+            @input="handleNewMemoInput()"
             @keydown.enter.prevent="handleMemoInlineEnter()"
             @keydown.esc.stop="closeMemoInline()"
             @blur="handleMemoInlineBlur()"
@@ -635,7 +586,7 @@ async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
         </div>
 
         <div v-else class="ghost-entry">
-          · 备忘
+          - 备忘
         </div>
       </section>
     </div>

@@ -392,7 +392,7 @@ mod tests {
         let drive = DriveClient::new_with_base(format!("http://{}", addr));
         let snap = SyncSnapshotV1 {
             format_version: 1,
-            schema_version: 4,
+            schema_version: 5,
             revision: 3,
             exported_at: "2026-12-03T00:00:00Z".to_string(),
             device_id: "d1".to_string(),
@@ -400,6 +400,7 @@ mod tests {
             weekly_focus: vec![],
             daily_task: vec![],
             daily_memo: vec![],
+            persistent_goals: vec![],
             tombstones: vec![],
             synced_settings: None,
         };

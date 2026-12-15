@@ -1,9 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue';
 import { Check, Trash2 } from 'lucide-vue-next';
-import { useDragReorder } from '@/composables/useDragReorder';
-import type { WeekDayMeta } from '@/core/dateUtils';
-import { applyMemoBulletToInput } from '@/core/memoInputHelper';
+import { weekStartOf, type WeekDayMeta } from '@/core/dateUtils';
 import {
   classifyQuickLine,
   formatCompactRange,
@@ -23,26 +21,22 @@ const props = defineProps<{
 const store = useScheduleStore();
 
 const tasks = computed(() => store.tasksForDate(props.day.date));
-const taskListRef = ref<HTMLUListElement | null>(null);
+const isFocused = computed(
+  () => store.focusedDateForWeek(weekStartOf(props.day.date)) === props.day.date
+);
 
 const isQuickTyping = ref(false);
 const quickDraft = ref('');
 const quickError = ref('');
 const quickInputRef = ref<HTMLInputElement | null>(null);
-const isQuickComposing = ref(false);
 
 const editingTaskId = ref<string | null>(null);
 const editDraft = ref('');
 const editError = ref('');
 const editInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
 
-const { draggingId, dropIndicator, onRowPointerDown } = useDragReorder({
-  getItemIds: () => tasks.value.map((t) => t.id),
-  getRowElements: () =>
-    Array.from(taskListRef.value?.querySelectorAll<HTMLElement>('[data-drag-id]') ?? []),
-  onReorder: (orderedIds) => store.reorderTasks(props.day.date, orderedIds),
-  isDisabled: () => editingTaskId.value !== null,
-});
+const draggingId = ref<string | null>(null);
+const dropIndicator = ref<{ id: string; position: 'before' | 'after' } | null>(null);
 
 function focusElAtEnd(el: HTMLInputElement | null): void {
   if (!el) return;
@@ -58,6 +52,7 @@ function resolveEditInput(): HTMLInputElement | null {
 
 async function handleBlankClick(): Promise<void> {
   if (editingTaskId.value) return;
+  if (!isFocused.value) return;
   isQuickTyping.value = true;
   quickDraft.value = '【】';
   quickError.value = '';
@@ -69,23 +64,10 @@ function closeQuickInput(): void {
   isQuickTyping.value = false;
   quickDraft.value = '';
   quickError.value = '';
-  isQuickComposing.value = false;
 }
 
-function handleQuickInput(e: Event): void {
+function handleQuickInput(): void {
   quickError.value = '';
-  const inputEvent = e as InputEvent;
-  if (isQuickComposing.value || inputEvent.isComposing) return;
-  applyMemoBulletToInput(quickInputRef.value, quickDraft.value, (next) => {
-    quickDraft.value = next;
-  });
-}
-
-function handleQuickCompositionEnd(): void {
-  isQuickComposing.value = false;
-  applyMemoBulletToInput(quickInputRef.value, quickDraft.value, (next) => {
-    quickDraft.value = next;
-  });
 }
 
 async function commitQuickInput(keepOpen: boolean): Promise<void> {
@@ -209,6 +191,64 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
   });
   cancelEditTask();
 }
+
+function handleTaskDragStart(task: DailyTask, e: DragEvent): void {
+  if (editingTaskId.value === task.id || !e.dataTransfer) return;
+  draggingId.value = task.id;
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData(
+    'application/x-localschedule-task',
+    JSON.stringify({ taskId: task.id, fromDate: task.taskDate })
+  );
+}
+
+function handleTaskDragOver(targetTask: DailyTask, e: DragEvent): void {
+  if (!draggingId.value || draggingId.value === targetTask.id) return;
+  if (!e.dataTransfer?.types.includes('application/x-localschedule-task')) return;
+  e.preventDefault();
+  e.stopPropagation();
+  e.dataTransfer.dropEffect = 'move';
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  const position = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+  dropIndicator.value = { id: targetTask.id, position };
+}
+
+function handleTaskDragLeave(targetTask: DailyTask, e: DragEvent): void {
+  const related = e.relatedTarget as Node | null;
+  const current = e.currentTarget as HTMLElement | null;
+  if (current && related && current.contains(related)) return;
+  if (dropIndicator.value?.id === targetTask.id) {
+    dropIndicator.value = null;
+  }
+}
+
+async function handleTaskDrop(targetTask: DailyTask, e: DragEvent): Promise<void> {
+  if (!draggingId.value) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const sourceId = draggingId.value;
+  const indicator = dropIndicator.value;
+  draggingId.value = null;
+  dropIndicator.value = null;
+
+  if (sourceId === targetTask.id) return;
+  const ids = tasks.value.map((t) => t.id);
+  const fromIdx = ids.indexOf(sourceId);
+  if (fromIdx === -1) return;
+  ids.splice(fromIdx, 1);
+  let insertIdx = ids.indexOf(targetTask.id);
+  if (insertIdx === -1) return;
+  if (indicator?.position === 'after') {
+    insertIdx += 1;
+  }
+  ids.splice(insertIdx, 0, sourceId);
+  await store.reorderTasks(props.day.date, ids);
+}
+
+function handleTaskDragEnd(): void {
+  draggingId.value = null;
+  dropIndicator.value = null;
+}
 </script>
 
 <template>
@@ -217,16 +257,15 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
     :class="{
       'is-today': day.isToday,
       'is-weekend': day.isWeekend,
-      'is-last-col': props.isLastCol ?? colIndex === 6,
     }"
-    :style="{ gridColumn: colIndex + 1, gridRow: 2 }"
     @click="handleBlankClick()"
   >
-    <ul v-if="tasks.length > 0" ref="taskListRef" class="task-list">
+    <ul v-if="tasks.length > 0" class="task-list">
       <li
         v-for="task in tasks"
         :key="task.id"
         :data-drag-id="task.id"
+        :draggable="editingTaskId !== task.id"
         class="task-card"
         :class="{
           'is-done': task.isDone,
@@ -235,7 +274,11 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
           'drag-over-before': dropIndicator?.id === task.id && dropIndicator.position === 'before',
           'drag-over-after': dropIndicator?.id === task.id && dropIndicator.position === 'after',
         }"
-        @pointerdown="onRowPointerDown(task.id, $event)"
+        @dragstart="handleTaskDragStart(task, $event)"
+        @dragover="handleTaskDragOver(task, $event)"
+        @dragleave="handleTaskDragLeave(task, $event)"
+        @drop="handleTaskDrop(task, $event)"
+        @dragend="handleTaskDragEnd"
         @click.stop
       >
         <div v-if="editingTaskId === task.id" class="doc-input-wrap inline-edit" data-no-drag>
@@ -307,10 +350,8 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
         type="text"
         class="doc-line-input"
         :class="{ 'has-error': Boolean(quickError) }"
-        placeholder="【】9-10｜任务 或 · 备忘"
-        @compositionstart="isQuickComposing = true"
-        @compositionend="handleQuickCompositionEnd()"
-        @input="handleQuickInput($event)"
+        placeholder="【】9-10｜任务 或 - 备忘"
+        @input="handleQuickInput()"
         @keydown.enter.prevent="handleQuickEnter()"
         @keydown.esc.stop="closeQuickInput()"
         @blur="handleQuickBlur()"
@@ -326,28 +367,17 @@ async function handleEditBlur(task: DailyTask): Promise<void> {
 
 <style scoped>
 .tasks-cell {
+  flex: 1;
+  min-height: 98px;
   min-width: 0;
-  padding: 10px 10px 8px;
+  padding: 6px 10px 8px;
   display: flex;
   flex-direction: column;
   gap: 5px;
-  background: var(--bg-surface);
-  border-right: 1px solid var(--border-subtle);
+  background: transparent;
   border-bottom: 1px dashed rgba(31, 36, 43, 0.09);
   cursor: text;
   transition: background-color 0.14s ease;
-}
-
-.tasks-cell.is-last-col {
-  border-right: none;
-}
-
-.tasks-cell.is-weekend {
-  background: var(--bg-weekend);
-}
-
-.tasks-cell.is-today {
-  background: var(--bg-today);
 }
 
 .task-list {

@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import { buildBrowserPreviewSyncStatus, syncApi } from '@/services/syncApi';
+import { useGoalStore } from '@/stores/goalStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import type {
   FirstSyncProbeResult,
@@ -57,6 +58,7 @@ export const useSyncStore = defineStore('sync', () => {
 
   async function handleRemoteDataUpdated(_payload?: SyncDataUpdatedPayload): Promise<void> {
     const scheduleStore = useScheduleStore();
+    const goalStore = useGoalStore();
     if (scheduleStore.isEditingInline()) {
       scheduleStore.pendingRemoteRefresh = true;
       if (typeof window !== 'undefined' && !focusOutListenerAttached) {
@@ -68,7 +70,7 @@ export const useSyncStore = defineStore('sync', () => {
               focusOutListenerAttached = false;
               if (scheduleStore.pendingRemoteRefresh) {
                 scheduleStore.pendingRemoteRefresh = false;
-                void scheduleStore.reloadVisibleData();
+                void Promise.all([scheduleStore.reloadVisibleData(), goalStore.loadGoals()]);
               }
             }
           }, 0);
@@ -78,7 +80,7 @@ export const useSyncStore = defineStore('sync', () => {
       return;
     }
     scheduleStore.pendingRemoteRefresh = false;
-    await scheduleStore.reloadVisibleData();
+    await Promise.all([scheduleStore.reloadVisibleData(), goalStore.loadGoals()]);
   }
 
   async function confirmFirstSync(
@@ -93,7 +95,8 @@ export const useSyncStore = defineStore('sync', () => {
       firstSyncProbe.value = null;
 
       if (res.appliedRemoteCount > 0 || strategy === 'prefer_remote') {
-        await scheduleStore.reloadVisibleData();
+        const goalStore = useGoalStore();
+        await Promise.all([scheduleStore.reloadVisibleData(), goalStore.loadGoals()]);
       }
       applyStatusUpdate(await syncApi.getSyncStatus());
 

@@ -1,5 +1,34 @@
 export type ViewMode = 'week' | 'day';
 
+export type GoalStatus = 'active' | 'paused' | 'done' | 'dropped';
+
+export interface PersistentGoal {
+  id: string;
+  title: string;
+  note: string;
+  targetText: string | null;
+  currentStep: number | null;
+  totalSteps: number | null;
+  status: GoalStatus;
+  sortOrder: number;
+  startedAt: string;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export interface UpsertPersistentGoalInput {
+  id?: string;
+  title: string;
+  note?: string | null;
+  targetText?: string | null;
+  currentStep?: number | null;
+  totalSteps?: number | null;
+  status?: GoalStatus;
+  sortOrder?: number;
+  startedAt?: string | null;
+}
+
 export interface WeeklyFocus {
   id: string;
   weekStart: string;
@@ -63,6 +92,7 @@ export interface BackupPayload {
   weeklyFocus: WeeklyFocus[];
   dailyTask: DailyTask[];
   dailyMemo: DailyMemo[];
+  persistentGoals?: PersistentGoal[];
 }
 
 export type ParseTimeResult =
@@ -140,6 +170,13 @@ export type PendingDeleteItem =
       item: DailyMemo;
       expiresAt: number;
     };
+
+export interface UndoActionItem {
+  id: string;
+  message: string;
+  expiresAt: number;
+  onUndo: () => Promise<void> | void;
+}
 
 export interface ToastNotice {
   id: string;
