@@ -10,7 +10,8 @@
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
     "tauri": "tauri",
-    "build:windows": "tauri build --target x86_64-pc-windows-msvc --bundles nsis -- --locked",
+    "build:mcp": "node scripts/build-mcp-sidecar.mjs",
+    "build:windows": "node scripts/build-mcp-sidecar.mjs --target x86_64-pc-windows-msvc && tauri build --target x86_64-pc-windows-msvc --bundles nsis",
     "upgrade:mac": "bash scripts/upgrade-mac.sh"
   },
   "dependencies": {

@@ -1,23 +1,40 @@
 mod commands;
-mod core_schedule;
-mod data_store;
 mod export_service;
 mod google_auth;
 mod google_drive;
 mod sync_engine;
 mod sync_merge;
 
+pub use schedule_core::core_schedule;
+pub use schedule_core::data_store;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::Utc;
 use commands::NotificationDeliveryState;
+use core_schedule::SyncDataUpdatedEvent;
 use data_store::DataStore;
 use sync_engine::SyncEngine;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_notification::{NotificationExt, PermissionState};
+
+/// Formats a `reqwest::Error` with its full `std::error::Error::source` chain for clear network diagnostics.
+pub(crate) fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
 
 pub(crate) fn show_main_window(app: &AppHandle) {
     #[cfg(target_os = "macos")]
@@ -200,6 +217,48 @@ fn spawn_reminder_scheduler(app: AppHandle, shutdown: Arc<AtomicBool>) {
     });
 }
 
+fn spawn_external_change_observer(
+    app: AppHandle,
+    store: Arc<Mutex<DataStore>>,
+    sync_engine: Arc<SyncEngine>,
+    shutdown: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        while !shutdown.load(Ordering::SeqCst) {
+            for _ in 0..3 {
+                if shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+
+            let changed = {
+                let Ok(mut guard) = store.lock() else {
+                    continue;
+                };
+                match guard.poll_external_change_seq() {
+                    Ok(Some(_seq)) => true,
+                    Ok(None) | Err(_) => false,
+                }
+            };
+
+            if changed {
+                let _ = app.emit(
+                    "sync-data-updated",
+                    SyncDataUpdatedEvent {
+                        applied_remote_count: 1,
+                        synced_at: Utc::now().to_rfc3339(),
+                    },
+                );
+                sync_engine.notify_local_change();
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let store = Arc::new(Mutex::new(
@@ -220,6 +279,7 @@ pub fn run() {
     let exit_coord_tray = exit_coord.clone();
     let exit_coord_run = exit_coord.clone();
     let shutdown_setup = Arc::clone(&shutdown);
+    let store_setup = Arc::clone(&store);
     let sync_engine_setup = Arc::clone(&sync_engine);
 
     let mut builder = tauri::Builder::default();
@@ -242,6 +302,12 @@ pub fn run() {
         .setup(move |app| {
             setup_tray(app.handle(), exit_coord_tray.clone())?;
             spawn_reminder_scheduler(app.handle().clone(), shutdown_setup.clone());
+            spawn_external_change_observer(
+                app.handle().clone(),
+                store_setup.clone(),
+                sync_engine_setup.clone(),
+                shutdown_setup.clone(),
+            );
             sync_engine_setup.spawn_background_loop(app.handle().clone());
             Ok(())
         })
@@ -298,6 +364,7 @@ pub fn run() {
             commands::update_sync_settings,
             commands::notify_window_focused,
             commands::open_sync_backups_dir,
+            commands::get_mcp_config_info,
         ])
         .build(tauri::generate_context!())
         .expect("构建本地日程桌面应用失败");

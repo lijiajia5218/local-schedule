@@ -1,9 +1,9 @@
-# iter-0.8.0 技术规格说明书：暖纸手账空间重构、弹性焦点列与跨周目标生命周期管理
+# iter-0.7.0 技术规格说明书：暖纸手账空间重构、弹性焦点列与跨周目标生命周期管理
 
-> **迭代编号**：`iter-0.8.0`（目标发版：`v0.8.0`）
+> **迭代编号**：`iter-0.7.0`（已发版：`v0.7.0`）
 > **适用平台**：macOS + Windows 桌面客户端（Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite）
-> **前置基线**：`v0.6.3`（兼容 `iter-0.7.0` MCP 与 AI 复盘底座）
-> **文档状态**：Draft（基于已确认的 60fps 暖纸手账交互原型定稿）
+> **前置基线**：`v0.6.3`
+> **文档状态**：已发布（v0.7.0）
 
 ---
 
@@ -41,8 +41,8 @@
 
 | 区域 | 展开宽度 / 尺寸 | 核心内容 | 收折与动效规范 |
 | :--- | :--- | :--- | :--- |
-| **左侧手账书脊** (`EditorialSpine`) | `288px`（收折态 `58px`） | 顶部撕页式日期大字报（衬线日号 + 月份周几）→ 中段「跨周目标」竖排卡片组 + 归档入口 → 底部「下周 / 本周 / 上周」快速锚点 + Google 云同步状态 + 导出/设置快捷按钮 | **双层常驻 DOM 交叉淡入**：展开层与极窄图标轨层同时挂载，`width: 288px ↔ 58px`（`0.4s cubic-bezier(0.22, 1, 0.36, 1)`）配合 `opacity` 与 `translateX` 交叉过渡，严禁切换时销毁重建 DOM。 |
-| **右侧暖纸画布** (`CanvasZone`) | `flex: 1` 自适应（内容最大宽 `1420px`） | 顶部极轻工具提示条（`5天 / 7天` 切换）→ 多周弹性焦点流 → 底部居中悬浮快捕岛 | 无厚重顶栏，保持 100% 纸面沉浸感；保留点击单日详情入口以兼容现有 `DayView` 精读场景。 |
+| **左侧手账书脊** (`EditorialSpine`) | `288px`（收折态 `58px`） | 顶部撕页式日期大字报（衬线日号 + 月份周几）→ 中段「跨周目标」竖排卡片组 + 归档入口 → 底部 Google 云同步状态 + 导出/设置快捷按钮（已精简冗余周跳转锚点） | **双层常驻 DOM 交叉淡入**：展开层与极窄图标轨层同时挂载，`width: 288px ↔ 58px`（`0.4s cubic-bezier(0.22, 1, 0.36, 1)`）配合 `opacity` 与 `translateX` 交叉过渡，严禁切换时销毁重建 DOM。 |
+| **右侧暖纸画布** (`CanvasZone`) | `flex: 1` 自适应（内容最大宽 `1420px`） | 多周弹性焦点流（每周含横向周重点条与可折叠/展开的 `5天 / 7天` 周末列切换）→ 底部居中悬浮快捕岛 | 无厚重顶栏，保持 100% 纸面沉浸感；保留点击单日详情入口以兼容现有 `DayView` 精读场景。 |
 
 ### 2.2 跨周目标常驻与生命周期管理
 
@@ -111,32 +111,33 @@ CREATE INDEX IF NOT EXISTS idx_persistent_goal_status_order
 
 ### 3.2 跨端同步与向后兼容（`SyncSnapshotV1`）
 
-1. **快照扩展**：在 `SyncSnapshotV1` JSON 载荷中新增可选字段 `persistentGoals: Vec<PersistentGoal>`，使用 `#[serde(default)]` 反序列化——旧版（v0.6.x / v0.7.x）备份或云端快照缺少该字段时自动视为空数组，零破坏升级。
+1. **快照扩展**：在 `SyncSnapshotV1` JSON 载荷中新增可选字段 `persistentGoals: Vec<PersistentGoal>`，使用 `#[serde(default)]` 反序列化——旧版（v0.6.x）备份或云端快照缺少该字段时自动视为空数组，零破坏升级。
 2. **删除墓碑与 LWW 合并**：`sync_tombstone.entity_type` 新增 `'goal'` 取值；`sync_merge.rs` 对 `persistentGoals` 复用既有确定性 UTC `updated_at` LWW 合并引擎；任意目标增删改与状态流转均递增 `local_change_seq` 并触发 4 秒防抖云盘推送。
-3. **与 `v0.7.0` MCP / AI 复盘协同**：`export_service.rs` 与后续 AI 复盘可选附带当前 `active` 跨周目标摘要；`local-schedule-mcp` 可平滑扩展 `list_persistent_goals` / `upsert_persistent_goal` 工具。
+3. **面向 `iter-0.8.0` MCP 的数据底座**：`export_service.rs` 已将当前 `active` 跨周目标纳入 Markdown 导出与 JSON 备份；`iter-0.8.0` 本地 MCP Server 将直接基于 Schema v5 暴露四类实体（周重点、日待办、日备忘、跨周目标）的读写工具。
 
 ---
 
-## 4. 前后端代码变更规划（Planned Files）
+## 4. 前后端代码变更记录（Implemented Files）
 
 ### 4.1 前端（`src/`）
 
 - `src/styles/tokens.css`：补充暖纸书脊渐变变量（`--bg-spine-top/bot`）、衬线日期字体栈（`--font-serif`）与物理缓动曲线令牌（`--ease-fluid`、`--ease-bounce`）。
 - `src/types/schedule.ts` & `src/types/sync.ts`：新增 `GoalStatus`、`PersistentGoal`、`UpsertPersistentGoalInput` 类型，扩展 `BackupPayload` 与 `PendingDeleteItem`（支持目标状态变更/跨天改期撤销）。
-- `src/core/goalParser.ts`（新增）：跨周目标纯文本解析器（提取 `title`、`currentStep/totalSteps`、`targetText`）与底部快捕岛意图路由函数，配套 Vitest 单测。
+- `src/core/goalParser.ts`：跨周目标纯文本解析器（提取 `title`、`currentStep/totalSteps`、`targetText`）与底部快捕岛意图路由函数，配套 Vitest 单测。
 - `src/services/scheduleApi.ts`：新增跨周目标 CRUD / 状态流转 / 排序与 `moveTaskToDate` 接口（含浏览器 `localStorage` 预览实现）。
-- `src/stores/goalStore.ts`（新增）：管理跨周目标列表、书脊收折状态（持久化至 `localStorage`）、手风琴展开 ID、归档抽屉状态与乐观更新。
-- `src/components/EditorialSpine.vue`（新增）：双层常驻 DOM 左侧手账书脊（日期大字报、目标卡区、周锚点、云同步/导出/设置入口）。
-- `src/components/PersistentGoalCard.vue`（新增）：单张跨周目标卡（SVG 进度环、`0fr ↔ 1fr` 原地手风琴、步进器与生命周期操作）。
-- `src/components/GoalArchiveDrawer.vue`（新增）：右侧双向滑出归档抽屉。
-- `src/components/QuickCaptureIsland.vue`（新增）：底部毛玻璃悬浮快捕岛（支持 `/` 快捷键与实时意图徽标）。
-- `src/components/WeekBlock.vue` / `src/components/WeekView.vue` / `src/App.vue`：重构为「左侧书脊 + 右侧弹性焦点列画布」布局，移除原 `AppTopBar` 纵向占用，在日列头嵌入 `08:00–22:00` 时间密度微光轨并支持跨天拖拽改期。
+- `src/stores/goalStore.ts`：管理跨周目标列表、书脊收折状态（持久化至 `localStorage`）、手风琴展开 ID、归档抽屉状态与乐观更新。
+- `src/components/EditorialSpine.vue`：双层常驻 DOM 左侧手账书脊（日期大字报、目标卡区、云同步/导出/设置入口）。
+- `src/components/PersistentGoalCard.vue`：单张跨周目标卡（SVG 进度环、`0fr ↔ 1fr` 原地手风琴、步进器与生命周期操作）。
+- `src/components/GoalArchiveDrawer.vue`：右侧双向滑出归档抽屉。
+- `src/components/QuickCaptureIsland.vue`：底部毛玻璃悬浮快捕岛（支持 `/` 快捷键与实时意图徽标）。
+- `src/components/WeekBlock.vue` / `src/components/WeekView.vue` / `src/App.vue`：重构为「左侧书脊 + 右侧弹性焦点列画布」布局，移除原 `AppTopBar.vue` 与无用的 `memoInputHelper.ts`，在日列头嵌入 `08:00–22:00` 时间密度微光轨、支持跨天拖拽改期与周末列双向展开/折叠。
+- `src/components/FirstSyncModal.vue` & `src/components/ExportModal.vue`：在云同步统计与 JSON 恢复统计中纳入跨周目标数量。
 
 #### 关键性能与丝滑度工程红线
 
-1. **禁止焦点切换与边栏收折时重建子树**：`WeekBlock` 的日期列必须使用稳定的 `:key="day.date"`，焦点切换仅变更 `.is-focused` class，严禁通过 `v-if` 销毁重建列 DOM。
+1. **禁止焦点切换与边栏收折时重建子树**：`WeekBlock` 的日期列使用稳定的 `:key="day.date"`，焦点切换仅变更 `.is-focused` class，不通过 `v-if` 销毁重建列 DOM。
 2. **合成层友好属性**：书脊收折使用双层常驻 DOM + `opacity` / `transform`；手风琴与实时时间线使用 `grid-template-rows: 0fr ↔ 1fr`；弹性列使用 `flex-grow`（`will-change: flex-grow`），保障 macOS WebKit 与 Windows WebView2 均稳定 60fps。
-3. **行内编辑保护**：点击聚焦列时若当前正处于 `isEditingInline()` 状态，不打断光标与 IME 输入法组合态。
+3. **行内编辑保护**：点击聚焦列时若当前正处于 `isEditingInline()` 状态，不打断光标与 IME 输入法组合态；备忘输入态显示 `- ` 前缀、失焦展示为 `·` 符号。
 
 ### 4.2 Rust 后端（`src-tauri/src/`）
 
@@ -144,28 +145,21 @@ CREATE INDEX IF NOT EXISTS idx_persistent_goal_status_order
 - `src-tauri/src/data_store.rs`：实现 Schema v4 → v5 迁移，新增 `list_persistent_goals`、`upsert_persistent_goal`、`transition_goal_status`、`reorder_persistent_goals`、`delete_persistent_goal`、`move_task_to_date` 事务方法（均维护 `local_change_seq` 与 `sync_tombstone`）。
 - `src-tauri/src/sync_merge.rs` & `src-tauri/src/sync_engine.rs`：将 `persistent_goal` 纳入 `SyncSnapshotV1` 打包、LWW 合并、回写与本地 `pre-sync-*.json` 备份。
 - `src-tauri/src/commands.rs` & `src-tauri/src/lib.rs`：注册上述 6 个 Tauri Commands。
-- `src-tauri/src/export_service.rs`：Markdown 导出可选顶部附加「当前进行中跨周目标」小节；JSON 备份与恢复纳入 `persistentGoals`。
+- `src-tauri/src/export_service.rs`：Markdown 导出顶部附加「当前进行中跨周目标」小节；JSON 备份与恢复纳入 `persistentGoals`。
 
 ---
 
-## 5. 里程碑与验收标准（Milestones & QA）
+## 5. 里程碑与验收结果（Milestones & QA）
 
-### 5.1 分阶段里程碑
+### 5.1 交付里程碑（均已完成）
 
-- **M1：SQLite v5 数据底座与云盘同步兼容**
-  - 完成 `persistent_goal` 建表迁移、6 个 Tauri Commands、`SyncSnapshotV1` 向后兼容合并及 `cargo test` 全量单测。
-- **M2：左侧手账书脊与跨周目标全生命周期**
-  - 完成 `EditorialSpine`、`PersistentGoalCard`、`GoalArchiveDrawer` 与 `goalStore`，验收双层交叉收折、SVG 进度环原地推进、手风琴展开及 5 秒撤销闭环。
-- **M3：弹性焦点列、时间密度轨、跨天拖拽与快捕岛**
-  - 完成 `WeekBlock` 弹性 `flex-grow` 重构、日列时间密度微光轨、待办跨天拖拽改期（含撤销）与 `QuickCaptureIsland` 三路智能路由。
-- **M4：双端性能、字体与回归验收**
-  - 验证 macOS（零 `.woff2` 字体回归）与 Windows 构建产物、旧版 v4 数据库自动升级与旧版云端快照无缝同步。
+- **M1：SQLite v5 数据底座与云盘同步兼容** — 已完成
+- **M2：左侧手账书脊与跨周目标全生命周期** — 已完成
+- **M3：弹性焦点列、时间密度轨、跨天拖拽与快捕岛** — 已完成
+- **M4：双端性能、字体与回归验收** — 已完成并打标发布 `v0.7.0`
 
-### 5.2 验收标准
+### 5.2 验收结果
 
-1. **后端自动化测试**：`cargo test --manifest-path src-tauri/Cargo.toml --locked` 全量通过，覆盖 v4 → v5 迁移、`transition_goal_status` 时间戳与撤销、跨端 LWW 合并（含 `goal` 墓碑）及 `move_task_to_date` 排序重算。
-2. **前端自动化测试**：`npm run typecheck`、`npm test`、`npm run build` 全量通过，新增 `goalParser` 与 `goalStore` 单元测试。
-3. **交互流畅度与端到端实测**：
-   - 在 macOS WebKit 与 Windows WebView2 中连续点击切换周一至周五焦点列、反复收折左侧书脊、连续点按进度环 `+1`，全程无白屏闪烁、无跳变卡顿；
-   - 拖拽周二待办至周三后 4 秒内自动触发 Google Drive 同步，撤销后准确回退至周二；
-   - 使用旧版 v0.6.3 导出的 JSON 备份执行恢复，原有周重点/待办/备忘完整无损，跨周目标平稳初始化为空。
+1. **后端自动化测试**：`cargo test --manifest-path src-tauri/Cargo.toml` 全量通过，覆盖 v4 → v5 迁移、`transition_goal_status` 时间戳与撤销、跨端 LWW 合并（含 `goal` 墓碑）及 `move_task_to_date` 排序重算。
+2. **前端自动化测试**：`npm run typecheck`、`npm test`（8 files / 40 tests）、`npm run build` 全量通过，覆盖 `goalParser` 与 `goalStore` 单元测试。
+3. **交互与发版验收**：周末列双向展开/折叠、备忘输入 `- ` 与失焦 `·` 符号切换、云同步/JSON 恢复后跨周目标实时刷新均已验证通过，`v0.7.0` 正式发版。

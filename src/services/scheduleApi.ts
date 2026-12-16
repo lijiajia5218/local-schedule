@@ -9,6 +9,7 @@ import type {
   DailyTask,
   DayBundle,
   GoalStatus,
+  McpConfigInfo,
   PersistentGoal,
   UpsertPersistentGoalInput,
   WeekBundle,
@@ -1011,6 +1012,31 @@ export const scheduleApi = {
       return invoke<string | null>('get_notification_delivery_error');
     }
     return null;
+  },
+
+  async getMcpConfigInfo(): Promise<McpConfigInfo> {
+    if (isTauriRuntime()) {
+      return invoke<McpConfigInfo>('get_mcp_config_info');
+    }
+    const settings = readLocalSettings();
+    const binaryPath = '/Applications/本地日程.app/Contents/MacOS/local-schedule-mcp';
+    const configSnippet = JSON.stringify(
+      {
+        mcpServers: {
+          'local-schedule': {
+            command: binaryPath,
+          },
+        },
+      },
+      null,
+      2
+    );
+    return {
+      binaryPath,
+      binaryExists: false,
+      dataDir: settings.dataDir,
+      configSnippet,
+    };
   },
 
   async exportWeekMarkdown(weekStart: string): Promise<{ path?: string; content: string }> {

@@ -3,8 +3,10 @@ import { computed, onMounted, ref, watch } from 'vue';
 import {
   ArrowUpCircle,
   Bell,
+  Check,
   Cloud,
   CloudOff,
+  Copy,
   Database,
   FolderOpen,
   HardDrive,
@@ -12,6 +14,7 @@ import {
   LogOut,
   RefreshCw,
   ShieldCheck,
+  Terminal,
   X,
 } from 'lucide-vue-next';
 import {
@@ -23,6 +26,7 @@ import { isTauriRuntime, scheduleApi } from '@/services/scheduleApi';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import { useSyncStore } from '@/stores/syncStore';
 import { useUpdaterStore } from '@/stores/updaterStore';
+import type { McpConfigInfo } from '@/types/schedule';
 
 const emit = defineEmits<{
   close: [];
@@ -41,6 +45,9 @@ const confirmLogout = ref(false);
 const avatarFailed = ref(false);
 const notifPerm = ref<NotificationPermissionStatus>('unsupported');
 const deliveryError = ref<string | null>(null);
+const mcpInfo = ref<McpConfigInfo | null>(null);
+const mcpError = ref('');
+const mcpCopied = ref(false);
 
 const saving = ref(false);
 const savingReminderCfg = ref(false);
@@ -131,10 +138,34 @@ watch(
   }
 );
 
+async function loadMcpInfo(): Promise<void> {
+  mcpError.value = '';
+  try {
+    mcpInfo.value = await scheduleApi.getMcpConfigInfo();
+  } catch (err) {
+    mcpError.value = err instanceof Error ? err.message : '获取本地 MCP 配置失败';
+  }
+}
+
 onMounted(async () => {
   notifPerm.value = await checkNotificationPermission();
   deliveryError.value = await scheduleApi.getNotificationDeliveryError();
+  await loadMcpInfo();
 });
+
+async function copyMcpConfig(): Promise<void> {
+  if (!mcpInfo.value?.configSnippet) return;
+  try {
+    await navigator.clipboard.writeText(mcpInfo.value.configSnippet);
+    mcpCopied.value = true;
+    store.pushToast('已复制 MCP 配置 JSON，可直接粘贴到 Claude Desktop / Cursor / Codex', 'success');
+    window.setTimeout(() => {
+      mcpCopied.value = false;
+    }, 1800);
+  } catch {
+    store.pushToast('复制失败，请手动选中下方 JSON 文本复制', 'error');
+  }
+}
 
 async function handleSendTestNotification(): Promise<void> {
   try {
@@ -180,6 +211,7 @@ async function saveDataDir(): Promise<void> {
   errorMsg.value = '';
   try {
     await store.updateDataDir(next);
+    await loadMcpInfo();
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '更新目录失败';
   } finally {
@@ -479,6 +511,50 @@ function jumpToExport(): void {
           </div>
         </div>
 
+        <div class="mcp-card">
+          <div class="mcp-head">
+            <div class="setting-label">
+              <Terminal :size="14" />
+              <span>本地 MCP 开放接口</span>
+              <span
+                v-if="isDesktop && mcpInfo"
+                class="perm-badge"
+                :class="mcpInfo.binaryExists ? 'perm-desktop-managed' : 'mcp-badge-warn'"
+              >
+                {{ mcpInfo.binaryExists ? '已就绪' : '未找到二进制' }}
+              </span>
+              <span v-else class="perm-badge">仅桌面端可用</span>
+            </div>
+            <button
+              v-if="mcpInfo"
+              type="button"
+              class="btn"
+              @click="copyMcpConfig()"
+            >
+              <Check v-if="mcpCopied" :size="13" />
+              <Copy v-else :size="13" />
+              <span>{{ mcpCopied ? '已复制' : '复制配置 JSON' }}</span>
+            </button>
+          </div>
+
+          <p class="sub-desc">
+            通过标准 MCP（<code>stdio</code>）协议供 Claude Desktop、Cursor、Codex、Claude Code 等本地 Agent 读写日程、空闲时段与跨周目标。Agent 修改后桌面端约 1.5 秒自动刷新并触发云同步。
+          </p>
+
+          <p v-if="mcpError" class="err-msg">{{ mcpError }}</p>
+          <template v-else-if="mcpInfo">
+            <pre class="mcp-code-block"><code>{{ mcpInfo.configSnippet }}</code></pre>
+            <div class="info-row">
+              <span class="info-key">数据目录</span>
+              <span class="info-val mono">{{ mcpInfo.dataDir }}</span>
+            </div>
+          </template>
+
+          <p class="perm-hint">
+            安全说明：仅限本机进程通过标准输入输出通信，不监听网络端口。macOS 若提示无权访问「文稿」目录，请在「系统设置 → 隐私与安全性 → 文件和文件夹」中为对应的 AI 客户端开启「文稿文件夹」权限。
+          </p>
+        </div>
+
         <div class="update-card">
           <div class="update-head">
             <div class="update-title-wrap">
@@ -627,6 +703,7 @@ function jumpToExport(): void {
 .sync-card,
 .reminder-card,
 .info-card,
+.mcp-card,
 .update-card {
   padding: 12px 14px;
   border-radius: var(--radius-md);
@@ -635,6 +712,32 @@ function jumpToExport(): void {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.mcp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mcp-badge-warn {
+  background: rgba(196, 138, 58, 0.14);
+  color: #a86c1c;
+}
+
+.mcp-code-block {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  overflow-x: auto;
+  user-select: all;
 }
 
 .reminder-row,

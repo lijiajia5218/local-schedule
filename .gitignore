@@ -1,7 +1,9 @@
 node_modules/
 dist/
 dist-ssr/
+/target/
 src-tauri/target/
+src-tauri/binaries/
 src-tauri/gen/
 .DS_Store
 *.sqlite

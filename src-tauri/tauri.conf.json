@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "node scripts/build-mcp-sidecar.mjs && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -28,6 +28,9 @@
     "active": true,
     "targets": "all",
     "createUpdaterArtifacts": true,
+    "externalBin": [
+      "binaries/local-schedule-mcp"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

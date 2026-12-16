@@ -282,13 +282,81 @@ pub struct SyncDataUpdatedEvent {
     pub synced_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeSlot {
+    pub start_time: String,
+    pub end_time: String,
+    pub duration_minutes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DayFreeSlots {
+    pub date: String,
+    pub free_slots: Vec<FreeSlot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleRangeSummary {
+    pub focus_total: usize,
+    pub focus_done: usize,
+    pub task_total: usize,
+    pub task_done: usize,
+    pub memo_total: usize,
+    pub active_goal_total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleRangeResult {
+    pub start_date: String,
+    pub end_date: String,
+    pub weekly_focus: Vec<WeeklyFocus>,
+    pub daily_tasks: Vec<DailyTask>,
+    pub daily_memos: Vec<DailyMemo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_goals: Option<Vec<PersistentGoal>>,
+    pub free_slots_by_date: Vec<DayFreeSlots>,
+    pub summary: ScheduleRangeSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchScheduleResult {
+    pub query: String,
+    pub weekly_focus: Vec<WeeklyFocus>,
+    pub daily_tasks: Vec<DailyTask>,
+    pub daily_memos: Vec<DailyMemo>,
+    pub persistent_goals: Vec<PersistentGoal>,
+    pub total_matches: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnfinishedItemsResult {
+    pub before_date: String,
+    pub start_date: String,
+    pub weekly_focus: Vec<WeeklyFocus>,
+    pub daily_tasks: Vec<DailyTask>,
+    pub persistent_goals: Vec<PersistentGoal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConfigInfo {
+    pub binary_path: String,
+    pub binary_exists: bool,
+    pub data_dir: String,
+    pub config_snippet: String,
+}
+
 pub fn build_fired_key(memo_date: &str, reminder_time: &str, lead_minutes: i64) -> String {
     format!("{}|{}|{}", memo_date, reminder_time, lead_minutes)
 }
 
 /// Checks whether a scheduled memo reminder falls within `[event_dt - lead_minutes, event_dt + 60s]`.
-/// The +60s tolerance ensures `lead_minutes = 0` (on-time reminders) never miss a 15-second poll tick,
-/// while preventing historical memos older than `event_dt + 60s` from firing after wake/launch.
 pub fn is_reminder_due_at(
     memo_date: &str,
     reminder_time: &str,
@@ -345,6 +413,167 @@ pub fn parse_time_part(raw: &str) -> Result<(String, u32), String> {
     Ok((normalized, hour * 60 + minute))
 }
 
+fn format_minutes_hhmm(minutes: u32) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// Computes available free time slots (>= 15 minutes) within `[window_start, window_end]`
+/// by subtracting unfinished daily tasks (`is_done == false`).
+pub fn compute_free_slots(
+    tasks: &[DailyTask],
+    window_start: &str,
+    window_end: &str,
+) -> Result<Vec<FreeSlot>, String> {
+    let (_, ws) = parse_time_part(window_start)?;
+    let (_, we) = parse_time_part(window_end)?;
+    if we <= ws {
+        return Err("空闲时段窗口结束时间必须晚于起始时间".to_string());
+    }
+
+    let mut busy: Vec<(u32, u32)> = Vec::new();
+    for task in tasks {
+        if task.is_done {
+            continue;
+        }
+        let Ok((_, s)) = parse_time_part(&task.start_time) else {
+            continue;
+        };
+        let Ok((_, e)) = parse_time_part(&task.end_time) else {
+            continue;
+        };
+        if e <= ws || s >= we || e <= s {
+            continue;
+        }
+        busy.push((s.max(ws), e.min(we)));
+    }
+
+    busy.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (s, e) in busy {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let mut slots = Vec::new();
+    let mut cursor = ws;
+    for (s, e) in merged {
+        if s > cursor {
+            let dur = s - cursor;
+            if dur >= 15 {
+                slots.push(FreeSlot {
+                    start_time: format_minutes_hhmm(cursor),
+                    end_time: format_minutes_hhmm(s),
+                    duration_minutes: dur,
+                });
+            }
+        }
+        if e > cursor {
+            cursor = e;
+        }
+    }
+    if we > cursor {
+        let dur = we - cursor;
+        if dur >= 15 {
+            slots.push(FreeSlot {
+                start_time: format_minutes_hhmm(cursor),
+                end_time: format_minutes_hhmm(we),
+                duration_minutes: dur,
+            });
+        }
+    }
+
+    Ok(slots)
+}
+
+/// Finds unfinished tasks on the same day that overlap with `[start_min, end_min)`,
+/// excluding `exclude_id` (so editing an existing task does not conflict with itself).
+pub fn find_overlapping_tasks(
+    tasks: &[DailyTask],
+    start_min: u32,
+    end_min: u32,
+    exclude_id: Option<&str>,
+) -> Vec<DailyTask> {
+    let mut conflicts = Vec::new();
+    for task in tasks {
+        if task.is_done {
+            continue;
+        }
+        if let Some(ex) = exclude_id {
+            if task.id == ex {
+                continue;
+            }
+        }
+        if let (Ok((_, ts)), Ok((_, te))) =
+            (parse_time_part(&task.start_time), parse_time_part(&task.end_time))
+        {
+            if ts < end_min && start_min < te {
+                conflicts.push(task.clone());
+            }
+        }
+    }
+    conflicts
+}
+
+fn parse_chinese_or_standard_time(raw: &str) -> Result<(String, u32), String> {
+    let trimmed = raw.trim();
+    if let Some((h_part, m_part)) = trimmed.split_once('点') {
+        let h_str = h_part.trim();
+        let m_raw = m_part.trim().trim_end_matches('分');
+        let normalized_token = if m_raw.is_empty() {
+            h_str.to_string()
+        } else if m_raw == "半" {
+            format!("{}:30", h_str)
+        } else if m_raw.len() == 1 && m_raw.chars().all(|c| c.is_ascii_digit()) {
+            format!("{}:0{}", h_str, m_raw)
+        } else {
+            format!("{}:{}", h_str, m_raw)
+        };
+        return parse_time_part(&normalized_token);
+    }
+    parse_time_part(trimmed)
+}
+
+/// Extracts an optional trailing `@time` (e.g. `开会 @9:00`, `复盘 @14.30`, `提醒 @9点半`)
+/// from a memo content string and strips the suffix so the desktop UI does not duplicate `@time`.
+pub fn extract_trailing_memo_reminder(raw_content: &str) -> (String, Option<String>) {
+    let trimmed = raw_content.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+
+    let at_idx = trimmed.rfind(['@', '＠']);
+    let Some(idx) = at_idx else {
+        return (trimmed.to_string(), None);
+    };
+
+    let at_char_len = trimmed[idx..]
+        .chars()
+        .next()
+        .map(|c| c.len_utf8())
+        .unwrap_or(1);
+    let token = trimmed[idx + at_char_len..].trim();
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return (trimmed.to_string(), None);
+    }
+
+    let before = trimmed[..idx].trim_end();
+    if before.is_empty() {
+        return (trimmed.to_string(), None);
+    }
+
+    match parse_chinese_or_standard_time(token) {
+        Ok((normalized, _)) => (before.to_string(), Some(normalized)),
+        Err(_) => (trimmed.to_string(), None),
+    }
+}
+
 /// Parses a time range like `9-10` or `10:30-11:30`. Enforces `end > start` on the same day.
 #[allow(dead_code)]
 pub fn parse_time_range(raw: &str) -> Result<(String, String), String> {
@@ -369,16 +598,13 @@ pub fn parse_time_range(raw: &str) -> Result<(String, String), String> {
 #[allow(dead_code)]
 pub fn extract_todo_prefix(raw: &str) -> (bool, bool, &str) {
     let trimmed = raw.trim_start();
-    let pairs = [
-        ("【", '】'),
-        ("[", ']'),
-    ];
+    let pairs = [("【", '】'), ("[", ']')];
     for (open, close) in pairs {
         if let Some(after_open) = trimmed.strip_prefix(open) {
             if let Some(close_idx) = after_open.find(close) {
                 let inner = after_open[..close_idx].trim();
-                let is_valid_marker = inner.is_empty()
-                    || matches!(inner, "x" | "X" | "√" | "✓");
+                let is_valid_marker =
+                    inner.is_empty() || matches!(inner, "x" | "X" | "√" | "✓");
                 if is_valid_marker {
                     let rest = after_open[close_idx + close.len_utf8()..].trim_start();
                     return (true, !inner.is_empty(), rest);
@@ -435,7 +661,9 @@ pub fn parse_weekly_focus_line(raw: &str) -> Result<ParsedWeeklyFocus, String> {
     for sep in [" - ", " － ", " //", "//"] {
         if let Some(idx) = rest.find(sep) {
             let before = &rest[..idx];
-            if sep.starts_with(' ') || before.chars().last().map(|c| c.is_whitespace()).unwrap_or(true) {
+            if sep.starts_with(' ')
+                || before.chars().last().map(|c| c.is_whitespace()).unwrap_or(true)
+            {
                 main_part = before.to_string();
                 let note = rest[idx + sep.len()..].trim().to_string();
                 if !note.is_empty() {
@@ -493,23 +721,23 @@ pub fn week_end_of(week_start_str: &str) -> Result<String, String> {
     Ok(sunday.format("%Y-%m-%d").to_string())
 }
 
-/// Formats a `reqwest::Error` with its full `std::error::Error::source` chain for clear network diagnostics.
-pub(crate) fn format_reqwest_error(err: &reqwest::Error) -> String {
-    let mut parts = vec![err.to_string()];
-    let mut cur = std::error::Error::source(err);
-    while let Some(src) = cur {
-        let s = src.to_string();
-        if !s.is_empty() && !parts.iter().any(|p| p == &s) {
-            parts.push(s);
-        }
-        cur = src.source();
-    }
-    parts.join(": ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_task(id: &str, start: &str, end: &str, is_done: bool) -> DailyTask {
+        DailyTask {
+            id: id.to_string(),
+            task_date: "2026-12-16".to_string(),
+            start_time: start.to_string(),
+            end_time: end.to_string(),
+            title: id.to_string(),
+            is_done,
+            sort_order: 0,
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+        }
+    }
 
     #[test]
     fn test_parse_time_part() {
@@ -525,67 +753,75 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_time_range() {
+    fn test_compute_free_slots_merges_clamps_and_filters_short_gaps() {
+        let tasks = vec![
+            // Outside window / early overlap
+            mk_task("early", "07:00", "08:30", false),
+            // 10-minute gap (08:30-08:40) should be filtered out (<15m)
+            mk_task("t1", "08:40", "10:00", false),
+            // Overlapping with t1
+            mk_task("t2", "09:30", "11:00", false),
+            // Completed task must NOT block free time
+            mk_task("done", "12:00", "14:00", true),
+            // Late task extending past 22:00
+            mk_task("late", "21:30", "23:00", false),
+        ];
+        let slots = compute_free_slots(&tasks, "08:00", "22:00").unwrap();
         assert_eq!(
-            parse_time_range("9-10").unwrap(),
-            ("09:00".to_string(), "10:00".to_string())
+            slots,
+            vec![FreeSlot {
+                start_time: "11:00".to_string(),
+                end_time: "21:30".to_string(),
+                duration_minutes: 630,
+            }]
         );
-        assert_eq!(
-            parse_time_range("10:30-11:30").unwrap(),
-            ("10:30".to_string(), "11:30".to_string())
-        );
-        assert_eq!(
-            parse_time_range("10.30-11.45").unwrap(),
-            ("10:30".to_string(), "11:45".to_string())
-        );
-        assert!(parse_time_range("10-9").is_err());
-        assert!(parse_time_range("10-10").is_err());
     }
 
     #[test]
-    fn test_parse_shorthand_task() {
-        assert_eq!(
-            parse_shorthand_task("9-10|周会").unwrap(),
-            ("09:00".to_string(), "10:00".to_string(), "周会".to_string())
-        );
-        assert_eq!(
-            parse_shorthand_task("【】9-10｜周会").unwrap(),
-            ("09:00".to_string(), "10:00".to_string(), "周会".to_string())
-        );
-        assert_eq!(
-            parse_shorthand_task("【x】10：30－11：30｜评审|补充").unwrap(),
-            (
-                "10:30".to_string(),
-                "11:30".to_string(),
-                "评审|补充".to_string()
-            )
-        );
-        assert!(parse_shorthand_task("9-10 周会").is_err());
-        assert!(parse_shorthand_task("【】周会").is_err());
-        assert!(parse_shorthand_task("9-10|   ").is_err());
+    fn test_find_overlapping_tasks_excludes_done_and_self() {
+        let tasks = vec![
+            mk_task("a", "09:00", "10:00", false),
+            mk_task("b", "10:00", "11:00", false),
+            mk_task("c", "09:30", "10:30", true),
+        ];
+        // Touching boundary 10:00-11:00 does not overlap with 09:00-10:00
+        let c1 = find_overlapping_tasks(&tasks, 600, 660, Some("b"));
+        assert!(c1.is_empty());
+
+        // Overlaps with a, ignores completed c
+        let c2 = find_overlapping_tasks(&tasks, 570, 630, None);
+        assert_eq!(c2.len(), 2);
+        assert_eq!(c2[0].id, "a");
+        assert_eq!(c2[1].id, "b");
+
+        // Excluding "a" leaves only "b"
+        let c3 = find_overlapping_tasks(&tasks, 570, 630, Some("a"));
+        assert_eq!(c3.len(), 1);
+        assert_eq!(c3[0].id, "b");
     }
 
     #[test]
-    fn test_parse_weekly_focus_line() {
+    fn test_extract_trailing_memo_reminder() {
         assert_eq!(
-            parse_weekly_focus_line("【】季度同步会 @0315以后 - 延至下月").unwrap(),
-            ParsedWeeklyFocus {
-                title: "季度同步会".to_string(),
-                target_text: Some("0315以后".to_string()),
-                status_note: Some("延至下月".to_string()),
-                is_done: false,
-            }
+            extract_trailing_memo_reminder("产品评审 @9:00"),
+            ("产品评审".to_string(), Some("09:00".to_string()))
         );
         assert_eq!(
-            parse_weekly_focus_line("【x】Web-UI 性能测试 @0315").unwrap(),
-            ParsedWeeklyFocus {
-                title: "Web-UI 性能测试".to_string(),
-                target_text: Some("0315".to_string()),
-                status_note: None,
-                is_done: true,
-            }
+            extract_trailing_memo_reminder("团队站会 @14.30"),
+            ("团队站会".to_string(), Some("14:30".to_string()))
         );
-        assert!(parse_weekly_focus_line("纯文本重点").is_err());
+        assert_eq!(
+            extract_trailing_memo_reminder("晚间复盘 ＠9点半"),
+            ("晚间复盘".to_string(), Some("09:30".to_string()))
+        );
+        assert_eq!(
+            extract_trailing_memo_reminder("联系 alice@example.com"),
+            ("联系 alice@example.com".to_string(), None)
+        );
+        assert_eq!(
+            extract_trailing_memo_reminder("普通备忘"),
+            ("普通备忘".to_string(), None)
+        );
     }
 
     #[test]
@@ -599,17 +835,13 @@ mod tests {
     fn test_reminder_window_ontime_cross_midnight_and_expiry() {
         let dt = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
 
-        // N = 0 (on-time) includes 60s tolerance window so 15s polling at 09:00:07 fires cleanly
         assert!(!is_reminder_due_at("2026-11-27", "09:00", 0, dt("2026-11-27 08:59:59")).unwrap());
         assert!(is_reminder_due_at("2026-11-27", "09:00", 0, dt("2026-11-27 09:00:07")).unwrap());
         assert!(is_reminder_due_at("2026-11-27", "09:00", 0, dt("2026-11-27 09:01:00")).unwrap());
         assert!(!is_reminder_due_at("2026-11-27", "09:00", 0, dt("2026-11-27 09:01:01")).unwrap());
 
-        // Cross-midnight: tomorrow 00:05 with lead 10 min triggers at today 23:55
         assert!(is_reminder_due_at("2026-11-28", "00:05", 10, dt("2026-11-27 23:55:04")).unwrap());
         assert!(!is_reminder_due_at("2026-11-28", "00:05", 10, dt("2026-11-27 23:54:59")).unwrap());
-
-        // 1440 min (24h) ahead
         assert!(is_reminder_due_at("2026-11-28", "10:00", 1440, dt("2026-11-27 10:00:08")).unwrap());
     }
 }

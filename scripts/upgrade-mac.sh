@@ -4,11 +4,15 @@ set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 
 APP_NAME="本地日程"
-SRC_APP="src-tauri/target/release/bundle/macos/${APP_NAME}.app"
 DEST_APP="/Applications/${APP_NAME}.app"
 
-echo "正在增量编译 macOS 客户端..."
+echo "正在增量编译 macOS 客户端（含 MCP Sidecar）..."
 npm run tauri build -- --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+SRC_APP="target/release/bundle/macos/${APP_NAME}.app"
+if [ ! -d "$SRC_APP" ]; then
+  SRC_APP="src-tauri/target/release/bundle/macos/${APP_NAME}.app"
+fi
 
 if [ ! -d "$SRC_APP" ]; then
   echo "未找到编译产物：$SRC_APP"
