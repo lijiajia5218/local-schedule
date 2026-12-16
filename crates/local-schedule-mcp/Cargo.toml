@@ -1,0 +1,12 @@
+[package]
+name = "local-schedule-mcp"
+version = "0.8.0"
+edition = "2021"
+description = "Local stdio MCP server for LocalSchedule"
+
+[[bin]]
+name = "local-schedule-mcp"
+path = "src/main.rs"
+
+[dependencies]
+schedule-core = { path = "../schedule-core" }

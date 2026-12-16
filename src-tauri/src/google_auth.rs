@@ -15,7 +15,8 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 use url::{form_urlencoded, Url};
 use uuid::Uuid;
 
-use crate::core_schedule::{format_reqwest_error, GoogleAccountProfile};
+use crate::core_schedule::GoogleAccountProfile;
+use crate::format_reqwest_error;
 
 const DEFAULT_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";

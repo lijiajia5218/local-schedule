@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/schedule-core",
+    "crates/local-schedule-mcp",
+    "src-tauri",
+]

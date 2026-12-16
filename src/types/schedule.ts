@@ -86,6 +86,13 @@ export interface AppSettings {
   closeToTray: boolean;
 }
 
+export interface McpConfigInfo {
+  binaryPath: string;
+  binaryExists: boolean;
+  dataDir: string;
+  configSnippet: string;
+}
+
 export interface BackupPayload {
   exportedAt: string;
   schemaVersion: number;

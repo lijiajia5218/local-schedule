@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 use uuid::Uuid;
 
-use crate::core_schedule::{format_reqwest_error, SyncSnapshotV1};
+use crate::core_schedule::SyncSnapshotV1;
+use crate::format_reqwest_error;
 
 const DEFAULT_DRIVE_API_BASE: &str = "https://www.googleapis.com";
 pub const SYNC_FILE_NAME: &str = "local-schedule-sync-v1.json";

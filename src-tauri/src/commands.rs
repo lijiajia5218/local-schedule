@@ -7,8 +7,8 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::core_schedule::{
     AppSettings, BackupPayload, DailyMemo, DailyTask, DayBundle, FirstSyncProbeResult,
-    FirstSyncStrategy, PersistentGoal, SyncResultSummary, SyncStatusSnapshot, WeekBundle,
-    WeeklyFocus,
+    FirstSyncStrategy, McpConfigInfo, PersistentGoal, SyncResultSummary, SyncStatusSnapshot,
+    WeekBundle, WeeklyFocus,
 };
 use crate::data_store::DataStore;
 use crate::export_service::{write_json_backup, write_week_markdown};
@@ -431,4 +431,59 @@ pub fn open_sync_backups_dir(app: AppHandle, state: StoreState<'_>) -> Result<()
     app.opener()
         .open_path(backups_dir.to_string_lossy().to_string(), None::<&str>)
         .map_err(|e| format!("打开同步备份目录失败: {}", e))
+}
+
+#[tauri::command]
+pub fn get_mcp_config_info(state: StoreState<'_>) -> Result<McpConfigInfo, String> {
+    let data_dir = {
+        let store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
+        store.get_settings()?.data_dir
+    };
+
+    let bin_name = if cfg!(windows) {
+        "local-schedule-mcp.exe"
+    } else {
+        "local-schedule-mcp"
+    };
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+    let resolved_path = if let Some(dir) = exe_dir {
+        let sibling = dir.join(bin_name);
+        if sibling.exists() {
+            sibling
+        } else if let Some(release_candidate) =
+            dir.parent().map(|p| p.join("release").join(bin_name))
+        {
+            if release_candidate.exists() {
+                release_candidate
+            } else {
+                sibling
+            }
+        } else {
+            sibling
+        }
+    } else {
+        std::path::PathBuf::from(bin_name)
+    };
+
+    let binary_exists = resolved_path.exists();
+    let binary_path = resolved_path.to_string_lossy().to_string();
+    let config_snippet = serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "local-schedule": {
+                "command": binary_path
+            }
+        }
+    }))
+    .map_err(|e| format!("生成 MCP 配置 JSON 失败: {}", e))?;
+
+    Ok(McpConfigInfo {
+        binary_path,
+        binary_exists,
+        data_dir,
+        config_snippet,
+    })
 }

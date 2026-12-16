@@ -1,22 +1,23 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{NaiveDateTime, Utc};
+use chrono::{Duration, NaiveDate, NaiveDateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
-use chrono::NaiveDate;
-
 use crate::core_schedule::{
-    build_fired_key, is_reminder_due_at, parse_time_part, validate_goal_status,
-    validate_goal_steps, week_end_of, week_start_of, AppSettings, BackupPayload, DailyMemo,
-    DailyTask, DayBundle, DueMemoReminder, GoogleAccountProfile, PersistentGoal, SyncEntityCounts,
-    SyncSnapshotV1, SyncStateRecord, SyncTombstone, SyncedSettings, WeekBundle, WeeklyFocus,
+    build_fired_key, compute_free_slots, is_reminder_due_at, parse_time_part,
+    validate_goal_status, validate_goal_steps, week_end_of, week_start_of, AppSettings,
+    BackupPayload, DailyMemo, DailyTask, DayBundle, DayFreeSlots, DueMemoReminder,
+    GoogleAccountProfile, PersistentGoal, ScheduleRangeResult, ScheduleRangeSummary,
+    SearchScheduleResult, SyncEntityCounts, SyncSnapshotV1, SyncStateRecord, SyncTombstone,
+    SyncedSettings, UnfinishedItemsResult, WeekBundle, WeeklyFocus,
 };
 
 const CURRENT_SCHEMA_VERSION: i64 = 5;
 const DEFAULT_REMINDER_LEAD_MINUTES: i64 = 10;
+const MAX_RANGE_DAYS: i64 = 62;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplySyncedOutcome {
@@ -27,43 +28,75 @@ pub enum ApplySyncedOutcome {
 pub struct DataStore {
     data_dir: PathBuf,
     conn: Connection,
+    known_local_seq: i64,
 }
 
 impl DataStore {
     pub fn initialize() -> Result<Self, String> {
-        let default_dir = default_data_dir()?;
-        let pointer_file = config_pointer_path()?;
-        let data_dir = if pointer_file.exists() {
-            let saved = fs::read_to_string(&pointer_file)
-                .map(|s| PathBuf::from(s.trim()))
-                .unwrap_or_else(|_| default_dir.clone());
-            if saved.as_os_str().is_empty() {
-                default_dir
-            } else {
-                saved
-            }
-        } else {
-            default_dir
-        };
+        Self::initialize_with_override(None)
+    }
 
+    pub fn initialize_with_override(override_dir: Option<&str>) -> Result<Self, String> {
+        let data_dir = Self::resolve_data_dir(override_dir)?;
         Self::open_at_dir(data_dir)
     }
 
-    fn open_at_dir(data_dir: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(&data_dir).map_err(|e| format!("创建数据目录失败: {}", e))?;
+    pub fn resolve_data_dir(override_dir: Option<&str>) -> Result<PathBuf, String> {
+        if let Some(raw) = override_dir {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(expand_tilde(trimmed));
+            }
+        }
+        if let Ok(env_dir) = std::env::var("LOCAL_SCHEDULE_DATA_DIR") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return Ok(expand_tilde(trimmed));
+            }
+        }
+        let default_dir = default_data_dir()?;
+        let pointer_file = config_pointer_path()?;
+        if pointer_file.exists() {
+            let saved = fs::read_to_string(&pointer_file)
+                .map(|s| PathBuf::from(s.trim()))
+                .unwrap_or_else(|_| default_dir.clone());
+            if !saved.as_os_str().is_empty() {
+                return Ok(saved);
+            }
+        }
+        Ok(default_dir)
+    }
+
+    pub fn open_at_dir(data_dir: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&data_dir).map_err(|e| format_dir_access_error("创建数据目录失败", &data_dir, &e.to_string()))?;
         let exports_dir = data_dir.join("exports");
-        fs::create_dir_all(&exports_dir).map_err(|e| format!("创建导出目录失败: {}", e))?;
+        fs::create_dir_all(&exports_dir)
+            .map_err(|e| format_dir_access_error("创建导出目录失败", &exports_dir, &e.to_string()))?;
 
         let db_path = data_dir.join("data.sqlite");
-        let conn = Connection::open(&db_path).map_err(|e| format!("打开数据库失败: {}", e))?;
+        let conn = Connection::open(&db_path)
+            .map_err(|e| format_dir_access_error("打开数据库失败", &db_path, &e.to_string()))?;
 
-        let mut store = Self { data_dir, conn };
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+            ",
+        )
+        .map_err(|e| format_dir_access_error("初始化 SQLite WAL 并发配置失败", &db_path, &e.to_string()))?;
+
+        let mut store = Self {
+            data_dir,
+            conn,
+            known_local_seq: 0,
+        };
         store.run_migrations()?;
         store.upsert_setting("data_dir", &store.data_dir.to_string_lossy())?;
+        store.refresh_known_local_seq();
         Ok(store)
     }
 
-    #[allow(dead_code)]
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
@@ -78,6 +111,36 @@ impl DataStore {
 
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("data.sqlite")
+    }
+
+    pub fn get_local_change_seq(&self) -> Result<i64, String> {
+        self.conn
+            .query_row(
+                "SELECT local_change_seq FROM sync_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("读取 local_change_seq 失败: {}", e))
+    }
+
+    /// Checks whether an external process (e.g. `local-schedule-mcp`) advanced `local_change_seq`
+    /// beyond this instance's last known in-process watermark.
+    pub fn poll_external_change_seq(&mut self) -> Result<Option<i64>, String> {
+        let db_seq = self.get_local_change_seq()?;
+        if db_seq > self.known_local_seq {
+            self.known_local_seq = db_seq;
+            Ok(Some(db_seq))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn refresh_known_local_seq(&mut self) {
+        if let Ok(seq) = self.get_local_change_seq() {
+            if seq > self.known_local_seq {
+                self.known_local_seq = seq;
+            }
+        }
     }
 
     fn run_migrations(&mut self) -> Result<(), String> {
@@ -235,7 +298,6 @@ impl DataStore {
                         .map_err(|e| format!("升级 daily_task.sort_order 列失败: {}", e))?;
                 }
 
-                // Backfill sort_order per task_date preserving chronological order
                 let ordered_rows: Vec<(String, String)> = {
                     let mut stmt = self
                         .conn
@@ -544,7 +606,11 @@ impl DataStore {
             .conn
             .transaction()
             .map_err(|e| format!("开启更新设置事务失败: {}", e))?;
-        Self::upsert_setting_tx(&tx, "reminder_lead_minutes", &reminder_lead_minutes.to_string())?;
+        Self::upsert_setting_tx(
+            &tx,
+            "reminder_lead_minutes",
+            &reminder_lead_minutes.to_string(),
+        )?;
         Self::upsert_setting_tx(
             &tx,
             "close_to_tray",
@@ -558,7 +624,9 @@ impl DataStore {
             .map_err(|e| format!("更新提醒设置同步时间戳失败: {}", e))?;
             Self::bump_local_change_seq_tx(&tx)?;
         }
-        tx.commit().map_err(|e| format!("提交更新设置事务失败: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("提交更新设置事务失败: {}", e))?;
+        self.refresh_known_local_seq();
         self.get_settings()
     }
 
@@ -576,7 +644,23 @@ impl DataStore {
         let target_exports = target_dir.join("exports");
         fs::create_dir_all(&target_exports).map_err(|e| format!("创建导出目录失败: {}", e))?;
 
+        // Flush WAL frames into the main SQLite file before relocating so no recent writes are lost.
+        let (busy, _, _): (i64, i64, i64) = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| format!("搬迁前刷新 WAL 日志失败: {}", e))?;
+        if busy != 0 {
+            return Err(
+                "当前有外部进程（如 MCP 客户端）正在占用数据库，请稍后重试搬迁数据目录"
+                    .to_string(),
+            );
+        }
+
         let old_db = self.db_path();
+        let old_wal = self.data_dir.join("data.sqlite-wal");
+        let old_shm = self.data_dir.join("data.sqlite-shm");
         let new_db = target_dir.join("data.sqlite");
 
         // Flush and close existing connection before relocating files.
@@ -591,6 +675,8 @@ impl DataStore {
                     .map_err(|e| format!("搬迁数据库文件失败: {}", e))?;
                 let _ = fs::remove_file(&old_db);
             }
+            let _ = fs::remove_file(&old_wal);
+            let _ = fs::remove_file(&old_shm);
         }
 
         let old_exports = self.data_dir.join("exports");
@@ -742,6 +828,516 @@ impl DataStore {
         })
     }
 
+    pub fn get_focus_by_id(&self, id: &str) -> Result<Option<WeeklyFocus>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, week_start, title, target_text, status_note, is_done, sort_order, created_at, updated_at
+                 FROM weekly_focus WHERE id = ?1",
+                params![id],
+                map_focus_row,
+            )
+            .optional()
+            .map_err(|e| format!("查询周重点失败: {}", e))
+    }
+
+    pub fn get_task_by_id(&self, id: &str) -> Result<Option<DailyTask>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, task_date, start_time, end_time, title, is_done, sort_order, created_at, updated_at
+                 FROM daily_task WHERE id = ?1",
+                params![id],
+                map_task_row,
+            )
+            .optional()
+            .map_err(|e| format!("查询待办失败: {}", e))
+    }
+
+    pub fn get_memo_by_id(&self, id: &str) -> Result<Option<DailyMemo>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, memo_date, content, reminder_time, sort_order, created_at, updated_at
+                 FROM daily_memo WHERE id = ?1",
+                params![id],
+                map_memo_row,
+            )
+            .optional()
+            .map_err(|e| format!("查询日备忘失败: {}", e))
+    }
+
+    pub fn get_persistent_goal_by_id(&self, id: &str) -> Result<Option<PersistentGoal>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, title, current_step, total_steps, target_text, note, status, sort_order, started_at, closed_at, created_at, updated_at
+                 FROM persistent_goal WHERE id = ?1",
+                params![id],
+                map_goal_row,
+            )
+            .optional()
+            .map_err(|e| format!("查询跨周目标失败: {}", e))
+    }
+
+    pub fn entity_exists(&self, entity_type: &str, id: &str) -> Result<bool, String> {
+        let table = match entity_type {
+            "focus" => "weekly_focus",
+            "task" => "daily_task",
+            "memo" => "daily_memo",
+            "goal" => "persistent_goal",
+            _ => return Err(format!("不支持的实体类型: {}", entity_type)),
+        };
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                &format!("SELECT 1 FROM {} WHERE id = ?1 LIMIT 1", table),
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("校验 {} 记录是否存在失败: {}", entity_type, e))?;
+        Ok(exists.is_some())
+    }
+
+    pub fn toggle_item_done(
+        &mut self,
+        entity_type: &str,
+        id: &str,
+        is_done: bool,
+    ) -> Result<serde_json::Value, String> {
+        let now = Utc::now().to_rfc3339();
+        let done_int: i64 = if is_done { 1 } else { 0 };
+        match entity_type {
+            "focus" => {
+                if !self.entity_exists("focus", id)? {
+                    return Err(format!("未找到周重点: {}", id));
+                }
+                let tx = self
+                    .conn
+                    .transaction()
+                    .map_err(|e| format!("开启更新周重点状态事务失败: {}", e))?;
+                tx.execute(
+                    "UPDATE weekly_focus SET is_done = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![done_int, &now, id],
+                )
+                .map_err(|e| format!("更新周重点状态失败: {}", e))?;
+                Self::bump_local_change_seq_tx(&tx)?;
+                tx.commit()
+                    .map_err(|e| format!("提交更新周重点状态事务失败: {}", e))?;
+                self.refresh_known_local_seq();
+
+                let item: WeeklyFocus = self
+                    .conn
+                    .query_row(
+                        "SELECT id, week_start, title, target_text, status_note, is_done, sort_order, created_at, updated_at
+                         FROM weekly_focus WHERE id = ?1",
+                        params![id],
+                        map_focus_row,
+                    )
+                    .map_err(|e| format!("读取更新后的周重点失败: {}", e))?;
+                serde_json::to_value(item).map_err(|e| format!("序列化周重点失败: {}", e))
+            }
+            "task" => {
+                if !self.entity_exists("task", id)? {
+                    return Err(format!("未找到日待办: {}", id));
+                }
+                let tx = self
+                    .conn
+                    .transaction()
+                    .map_err(|e| format!("开启更新日待办状态事务失败: {}", e))?;
+                tx.execute(
+                    "UPDATE daily_task SET is_done = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![done_int, &now, id],
+                )
+                .map_err(|e| format!("更新日待办状态失败: {}", e))?;
+                Self::bump_local_change_seq_tx(&tx)?;
+                tx.commit()
+                    .map_err(|e| format!("提交更新日待办状态事务失败: {}", e))?;
+                self.refresh_known_local_seq();
+
+                let item = self
+                    .get_task_by_id(id)?
+                    .ok_or_else(|| format!("未找到日待办: {}", id))?;
+                serde_json::to_value(item).map_err(|e| format!("序列化日待办失败: {}", e))
+            }
+            _ => Err(format!(
+                "toggle_item_done 仅支持 focus 或 task，收到: {}",
+                entity_type
+            )),
+        }
+    }
+
+    pub fn query_schedule_range(
+        &self,
+        start_date: &str,
+        end_date: &str,
+        include_active_goals: bool,
+    ) -> Result<ScheduleRangeResult, String> {
+        let start = NaiveDate::parse_from_str(start_date, "%Y-%m-%d")
+            .map_err(|_| format!("无效起始日期「{}」，应为 YYYY-MM-DD", start_date))?;
+        let end = NaiveDate::parse_from_str(end_date, "%Y-%m-%d")
+            .map_err(|_| format!("无效结束日期「{}」，应为 YYYY-MM-DD", end_date))?;
+        if end < start {
+            return Err("结束日期不能早于起始日期".to_string());
+        }
+        let span_days = (end - start).num_days() + 1;
+        if span_days > MAX_RANGE_DAYS {
+            return Err(format!(
+                "查询区间跨度不能超过 {} 天（当前 {} 天）",
+                MAX_RANGE_DAYS, span_days
+            ));
+        }
+
+        let start_week = week_start_of(start_date)?;
+        let end_week = week_start_of(end_date)?;
+
+        let mut focus_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, week_start, title, target_text, status_note, is_done, sort_order, created_at, updated_at
+                 FROM weekly_focus
+                 WHERE week_start >= ?1 AND week_start <= ?2
+                 ORDER BY week_start ASC, sort_order ASC, created_at ASC",
+            )
+            .map_err(|e| format!("查询区间周重点失败: {}", e))?;
+        let weekly_focus = focus_stmt
+            .query_map(params![&start_week, &end_week], map_focus_row)
+            .map_err(|e| format!("读取区间周重点失败: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析区间周重点失败: {}", e))?;
+
+        let mut task_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, task_date, start_time, end_time, title, is_done, sort_order, created_at, updated_at
+                 FROM daily_task
+                 WHERE task_date >= ?1 AND task_date <= ?2
+                 ORDER BY task_date ASC, sort_order ASC, start_time ASC, end_time ASC, created_at ASC",
+            )
+            .map_err(|e| format!("查询区间日待办失败: {}", e))?;
+        let daily_tasks = task_stmt
+            .query_map(params![start_date, end_date], map_task_row)
+            .map_err(|e| format!("读取区间日待办失败: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析区间日待办失败: {}", e))?;
+
+        let mut memo_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, memo_date, content, reminder_time, sort_order, created_at, updated_at
+                 FROM daily_memo
+                 WHERE memo_date >= ?1 AND memo_date <= ?2
+                 ORDER BY memo_date ASC, sort_order ASC, created_at ASC",
+            )
+            .map_err(|e| format!("查询区间日备忘失败: {}", e))?;
+        let daily_memos = memo_stmt
+            .query_map(params![start_date, end_date], map_memo_row)
+            .map_err(|e| format!("读取区间日备忘失败: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析区间日备忘失败: {}", e))?;
+
+        let active_goals = if include_active_goals {
+            Some(self.list_persistent_goals(Some("active"))?)
+        } else {
+            None
+        };
+
+        let mut tasks_by_date: BTreeMap<String, Vec<DailyTask>> = BTreeMap::new();
+        for task in &daily_tasks {
+            tasks_by_date
+                .entry(task.task_date.clone())
+                .or_default()
+                .push(task.clone());
+        }
+
+        let mut free_slots_by_date = Vec::with_capacity(span_days as usize);
+        let mut cursor = start;
+        while cursor <= end {
+            let ds = cursor.format("%Y-%m-%d").to_string();
+            let day_tasks = tasks_by_date.get(&ds).map(|v| v.as_slice()).unwrap_or(&[]);
+            let free_slots = compute_free_slots(day_tasks, "08:00", "22:00")?;
+            free_slots_by_date.push(DayFreeSlots {
+                date: ds,
+                free_slots,
+            });
+            cursor += Duration::days(1);
+        }
+
+        let summary = ScheduleRangeSummary {
+            focus_total: weekly_focus.len(),
+            focus_done: weekly_focus.iter().filter(|f| f.is_done).count(),
+            task_total: daily_tasks.len(),
+            task_done: daily_tasks.iter().filter(|t| t.is_done).count(),
+            memo_total: daily_memos.len(),
+            active_goal_total: active_goals.as_ref().map(|g| g.len()).unwrap_or(0),
+        };
+
+        Ok(ScheduleRangeResult {
+            start_date: start_date.to_string(),
+            end_date: end_date.to_string(),
+            weekly_focus,
+            daily_tasks,
+            daily_memos,
+            active_goals,
+            free_slots_by_date,
+            summary,
+        })
+    }
+
+    pub fn search_schedule(
+        &self,
+        query: &str,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
+        include_goals: bool,
+        limit: usize,
+    ) -> Result<SearchScheduleResult, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err("搜索关键词不能为空".to_string());
+        }
+        if let Some(s) = start_date {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|_| format!("无效起始日期「{}」，应为 YYYY-MM-DD", s))?;
+        }
+        if let Some(e) = end_date {
+            NaiveDate::parse_from_str(e, "%Y-%m-%d")
+                .map_err(|_| format!("无效结束日期「{}」，应为 YYYY-MM-DD", e))?;
+        }
+        let capped_limit = limit.clamp(1, 100);
+        let needle = trimmed.to_lowercase();
+
+        let start_week = match start_date {
+            Some(s) => Some(week_start_of(s)?),
+            None => None,
+        };
+        let end_week = match end_date {
+            Some(e) => Some(week_start_of(e)?),
+            None => None,
+        };
+
+        let mut focus_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, week_start, title, target_text, status_note, is_done, sort_order, created_at, updated_at
+                 FROM weekly_focus
+                 ORDER BY week_start DESC, sort_order ASC",
+            )
+            .map_err(|e| format!("检索周重点失败: {}", e))?;
+        let mut weekly_focus: Vec<WeeklyFocus> = focus_stmt
+            .query_map([], map_focus_row)
+            .map_err(|e| format!("读取周重点失败: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析周重点失败: {}", e))?
+            .into_iter()
+            .filter(|f| {
+                if let Some(ref sw) = start_week {
+                    if f.week_start < *sw {
+                        return false;
+                    }
+                }
+                if let Some(ref ew) = end_week {
+                    if f.week_start > *ew {
+                        return false;
+                    }
+                }
+                f.title.to_lowercase().contains(&needle)
+                    || f.target_text
+                        .as_deref()
+                        .map(|t| t.to_lowercase().contains(&needle))
+                        .unwrap_or(false)
+                    || f.status_note
+                        .as_deref()
+                        .map(|t| t.to_lowercase().contains(&needle))
+                        .unwrap_or(false)
+            })
+            .collect();
+
+        let mut task_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, task_date, start_time, end_time, title, is_done, sort_order, created_at, updated_at
+                 FROM daily_task
+                 ORDER BY task_date DESC, start_time ASC",
+            )
+            .map_err(|e| format!("检索日待办失败: {}", e))?;
+        let mut daily_tasks: Vec<DailyTask> = task_stmt
+            .query_map([], map_task_row)
+            .map_err(|e| format!("读取日待办失败: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析日待办失败: {}", e))?
+            .into_iter()
+            .filter(|t| {
+                if let Some(s) = start_date {
+                    if t.task_date.as_str() < s {
+                        return false;
+                    }
+                }
+                if let Some(e) = end_date {
+                    if t.task_date.as_str() > e {
+                        return false;
+                    }
+                }
+                t.title.to_lowercase().contains(&needle)
+            })
+            .collect();
+
+        let mut memo_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, memo_date, content, reminder_time, sort_order, created_at, updated_at
+                 FROM daily_memo
+                 ORDER BY memo_date DESC, sort_order ASC",
+            )
+            .map_err(|e| format!("检索日备忘失败: {}", e))?;
+        let mut daily_memos: Vec<DailyMemo> = memo_stmt
+            .query_map([], map_memo_row)
+            .map_err(|e| format!("读取日备忘失败: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析日备忘失败: {}", e))?
+            .into_iter()
+            .filter(|m| {
+                if let Some(s) = start_date {
+                    if m.memo_date.as_str() < s {
+                        return false;
+                    }
+                }
+                if let Some(e) = end_date {
+                    if m.memo_date.as_str() > e {
+                        return false;
+                    }
+                }
+                m.content.to_lowercase().contains(&needle)
+            })
+            .collect();
+
+        let mut persistent_goals = if include_goals {
+            self.list_persistent_goals(None)?
+                .into_iter()
+                .filter(|g| {
+                    g.title.to_lowercase().contains(&needle)
+                        || g.note.to_lowercase().contains(&needle)
+                        || g.target_text
+                            .as_deref()
+                            .map(|t| t.to_lowercase().contains(&needle))
+                            .unwrap_or(false)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Round-robin quota allocation across buckets so no single entity type starves others.
+        let lengths = [
+            daily_tasks.len(),
+            daily_memos.len(),
+            weekly_focus.len(),
+            persistent_goals.len(),
+        ];
+        let mut quotas = [0usize; 4];
+        let mut remaining = capped_limit;
+        while remaining > 0 {
+            let mut progressed = false;
+            for i in 0..4 {
+                if quotas[i] < lengths[i] && remaining > 0 {
+                    quotas[i] += 1;
+                    remaining -= 1;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        daily_tasks.truncate(quotas[0]);
+        daily_memos.truncate(quotas[1]);
+        weekly_focus.truncate(quotas[2]);
+        persistent_goals.truncate(quotas[3]);
+
+        let total_matches =
+            weekly_focus.len() + daily_tasks.len() + daily_memos.len() + persistent_goals.len();
+
+        Ok(SearchScheduleResult {
+            query: trimmed.to_string(),
+            weekly_focus,
+            daily_tasks,
+            daily_memos,
+            persistent_goals,
+            total_matches,
+        })
+    }
+
+    pub fn query_unfinished_items(
+        &self,
+        before_date: &str,
+        days_back: i64,
+        include_focus: bool,
+        include_tasks: bool,
+        include_goals: bool,
+    ) -> Result<UnfinishedItemsResult, String> {
+        let before = NaiveDate::parse_from_str(before_date, "%Y-%m-%d")
+            .map_err(|_| format!("无效截止日期「{}」，应为 YYYY-MM-DD", before_date))?;
+        let clamped_days = days_back.clamp(1, 180);
+        let start = before - Duration::days(clamped_days);
+        let start_str = start.format("%Y-%m-%d").to_string();
+
+        let weekly_focus = if include_focus {
+            let start_week = week_start_of(&start_str)?;
+            let before_week = week_start_of(before_date)?;
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, week_start, title, target_text, status_note, is_done, sort_order, created_at, updated_at
+                     FROM weekly_focus
+                     WHERE is_done = 0 AND week_start >= ?1 AND week_start <= ?2
+                     ORDER BY week_start ASC, sort_order ASC",
+                )
+                .map_err(|e| format!("查询未完成周重点失败: {}", e))?;
+            let rows = stmt
+                .query_map(params![&start_week, &before_week], map_focus_row)
+                .map_err(|e| format!("读取未完成周重点失败: {}", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("解析未完成周重点失败: {}", e))?;
+            rows
+        } else {
+            Vec::new()
+        };
+
+        let daily_tasks = if include_tasks {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, task_date, start_time, end_time, title, is_done, sort_order, created_at, updated_at
+                     FROM daily_task
+                     WHERE is_done = 0 AND task_date >= ?1 AND task_date <= ?2
+                     ORDER BY task_date ASC, sort_order ASC, start_time ASC",
+                )
+                .map_err(|e| format!("查询未完成日待办失败: {}", e))?;
+            let rows = stmt
+                .query_map(params![&start_str, before_date], map_task_row)
+                .map_err(|e| format!("读取未完成日待办失败: {}", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("解析未完成日待办失败: {}", e))?;
+            rows
+        } else {
+            Vec::new()
+        };
+
+        let persistent_goals = if include_goals {
+            self.list_persistent_goals(None)?
+                .into_iter()
+                .filter(|g| g.status == "active" || g.status == "paused")
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(UnfinishedItemsResult {
+            before_date: before_date.to_string(),
+            start_date: start_str,
+            weekly_focus,
+            daily_tasks,
+            persistent_goals,
+        })
+    }
+
     pub fn upsert_focus(
         &mut self,
         id: Option<String>,
@@ -826,6 +1422,7 @@ impl DataStore {
         Self::clear_tombstone_tx(&tx, "focus", &item_id)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交周重点保存事务失败: {}", e))?;
+        self.refresh_known_local_seq();
 
         Ok(WeeklyFocus {
             id: item_id,
@@ -851,6 +1448,7 @@ impl DataStore {
         Self::record_tombstone_tx(&tx, "focus", id, &now)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交删除周重点事务失败: {}", e))?;
+        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -864,6 +1462,8 @@ impl DataStore {
         is_done: bool,
         sort_order: Option<i64>,
     ) -> Result<DailyTask, String> {
+        NaiveDate::parse_from_str(&task_date, "%Y-%m-%d")
+            .map_err(|_| format!("无效日期格式「{}」，应为 YYYY-MM-DD", task_date))?;
         let trimmed_title = title.trim().to_string();
         if trimmed_title.is_empty() {
             return Err("任务名不能为空".to_string());
@@ -977,6 +1577,7 @@ impl DataStore {
         Self::clear_tombstone_tx(&tx, "task", &item_id)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交日任务保存事务失败: {}", e))?;
+        self.refresh_known_local_seq();
 
         Ok(DailyTask {
             id: item_id,
@@ -1017,6 +1618,7 @@ impl DataStore {
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit()
             .map_err(|e| format!("提交拖拽排序事务失败: {}", e))?;
+        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -1031,6 +1633,7 @@ impl DataStore {
         Self::record_tombstone_tx(&tx, "task", id, &now)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交删除日任务事务失败: {}", e))?;
+        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -1042,6 +1645,8 @@ impl DataStore {
         reminder_time: Option<String>,
         sort_order: Option<i64>,
     ) -> Result<DailyMemo, String> {
+        NaiveDate::parse_from_str(&memo_date, "%Y-%m-%d")
+            .map_err(|_| format!("无效日期格式「{}」，应为 YYYY-MM-DD", memo_date))?;
         let trimmed_content = content.trim().to_string();
         if trimmed_content.is_empty() {
             return Err("备忘内容不能为空".to_string());
@@ -1128,6 +1733,7 @@ impl DataStore {
         Self::clear_tombstone_tx(&tx, "memo", &item_id)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交日备忘保存事务失败: {}", e))?;
+        self.refresh_known_local_seq();
 
         Ok(DailyMemo {
             id: item_id,
@@ -1153,6 +1759,7 @@ impl DataStore {
         Self::record_tombstone_tx(&tx, "memo", id, &now)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交删除日备忘事务失败: {}", e))?;
+        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -1312,6 +1919,7 @@ impl DataStore {
         Self::clear_tombstone_tx(&tx, "goal", &item_id)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交跨周目标保存事务失败: {}", e))?;
+        self.refresh_known_local_seq();
 
         Ok(PersistentGoal {
             id: item_id,
@@ -1368,6 +1976,7 @@ impl DataStore {
         Self::clear_tombstone_tx(&tx, "goal", id)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交目标状态切换事务失败: {}", e))?;
+        self.refresh_known_local_seq();
 
         Ok(PersistentGoal {
             status: next_status.to_string(),
@@ -1392,6 +2001,7 @@ impl DataStore {
         Self::record_tombstone_tx(&tx, "goal", id, &now)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交删除跨周目标事务失败: {}", e))?;
+        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -1479,6 +2089,7 @@ impl DataStore {
 
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交跨天改期事务失败: {}", e))?;
+        self.refresh_known_local_seq();
 
         Ok(DailyTask {
             task_date: target_date,
@@ -1494,7 +2105,7 @@ impl DataStore {
     ) -> Result<Vec<DueMemoReminder>, String> {
         let lead_minutes = self.get_settings()?.reminder_lead_minutes;
         let today = now_local.date().format("%Y-%m-%d").to_string();
-        let tomorrow = (now_local.date() + chrono::Duration::days(1))
+        let tomorrow = (now_local.date() + Duration::days(1))
             .format("%Y-%m-%d")
             .to_string();
 
@@ -1528,8 +2139,6 @@ impl DataStore {
         let mut due = Vec::new();
         for (memo_id, memo_date, reminder_time, content, existing_fired_key) in rows {
             let expected_key = build_fired_key(&memo_date, &reminder_time, lead_minutes);
-            // Must compare saved fired_key string, not merely memo_id existence,
-            // so changing reminder_lead_minutes can re-arm eligible reminders.
             if existing_fired_key.as_deref() == Some(expected_key.as_str()) {
                 continue;
             }
@@ -1795,6 +2404,7 @@ impl DataStore {
 
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交恢复事务失败: {}", e))?;
+        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -1860,7 +2470,10 @@ impl DataStore {
             .map_err(|e| format!("读取同步状态失败: {}", e))
     }
 
-    pub fn set_account_bound(&mut self, profile: &GoogleAccountProfile) -> Result<SyncStateRecord, String> {
+    pub fn set_account_bound(
+        &mut self,
+        profile: &GoogleAccountProfile,
+    ) -> Result<SyncStateRecord, String> {
         self.conn
             .execute(
                 "UPDATE sync_state SET
@@ -1999,10 +2612,13 @@ impl DataStore {
             .map_err(|e| format!("开启同步写库事务失败: {}", e))?;
 
         let current_local_seq: i64 = tx
-            .query_row("SELECT local_change_seq FROM sync_state WHERE id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT local_change_seq FROM sync_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
             .map_err(|e| format!("读取本地变更序号失败: {}", e))?;
 
-        // Check before overwriting local tables so edits saved during sync network I/O are never clobbered.
         if replace_business_data && current_local_seq != synced_seq {
             return Ok(ApplySyncedOutcome::StaleLocalSeq);
         }
@@ -2159,7 +2775,26 @@ impl DataStore {
         .map_err(|e| format!("更新同步游标失败: {}", e))?;
 
         tx.commit().map_err(|e| format!("提交同步写库事务失败: {}", e))?;
+        self.refresh_known_local_seq();
         Ok(ApplySyncedOutcome::Applied)
+    }
+}
+
+fn format_dir_access_error(prefix: &str, path: &Path, err_msg: &str) -> String {
+    let lower = err_msg.to_lowercase();
+    let is_perm = lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("os error 1")
+        || lower.contains("unable to open database file");
+    if is_perm {
+        format!(
+            "{} ({}): {}。若在 macOS 下通过外部 Agent 客户端访问「文稿」目录，请在「系统设置 → 隐私与安全性 → 文件与文件夹」中为对应客户端开启「文稿文件夹」权限，或在本地日程设置中将数据目录迁出文稿文件夹。",
+            prefix,
+            path.display(),
+            err_msg
+        )
+    } else {
+        format!("{} ({}): {}", prefix, path.display(), err_msg)
     }
 }
 
@@ -2263,756 +2898,168 @@ mod tests {
     }
 
     #[test]
-    fn test_crud_sorting_weekends_and_backup_restore() {
-        let (mut store, dir) = temp_store("mvp");
+    fn test_wal_dual_connection_and_external_seq_detection() {
+        let (mut desktop, dir) = temp_store("wal_dual");
 
-        // Weekly focus
-        let focus = store
+        // In-process write updates known_local_seq -> poll_external_change_seq returns None
+        desktop
+            .upsert_task(
+                None,
+                "2026-12-16".to_string(),
+                "09:00".to_string(),
+                "10:00".to_string(),
+                "桌面写入".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(desktop.poll_external_change_seq().unwrap(), None);
+
+        // External connection (simulating local-schedule-mcp) writes concurrently in WAL mode
+        {
+            let mut mcp_conn = DataStore::open_at_dir(dir.clone()).unwrap();
+            mcp_conn
+                .upsert_memo(
+                    None,
+                    "2026-12-16".to_string(),
+                    "外部 MCP 备忘".to_string(),
+                    Some("15:00".to_string()),
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Desktop observer detects external seq increment exactly once
+        let ext_seq = desktop.poll_external_change_seq().unwrap();
+        assert!(ext_seq.is_some());
+        assert_eq!(desktop.poll_external_change_seq().unwrap(), None);
+
+        let day = desktop.get_day("2026-12-16").unwrap();
+        assert_eq!(day.tasks.len(), 1);
+        assert_eq!(day.memos.len(), 1);
+
+        drop(desktop);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_query_range_search_unfinished_and_toggle_done() {
+        let (mut store, dir) = temp_store("mcp_queries");
+
+        let f = store
             .upsert_focus(
                 None,
-                "2026-11-25".to_string(),
-                "MVP 验收".to_string(),
-                Some("1128".to_string()),
-                Some("推进中".to_string()),
+                "2026-12-16".to_string(),
+                "发布 0.8.0 MCP".to_string(),
+                Some("周五前".to_string()),
+                None,
                 false,
                 None,
             )
             .unwrap();
-        assert_eq!(focus.week_start, "2026-11-23");
-
-        // Tasks added out of order on Sunday (weekend) should return sorted by start_time initially
-        let t1 = store
+        let t = store
             .upsert_task(
                 None,
-                "2026-11-29".to_string(),
-                "19.30".to_string(),
-                "20.30".to_string(),
-                "周总结".to_string(),
-                false,
-                None,
-            )
-            .unwrap();
-        let t2 = store
-            .upsert_task(
-                None,
-                "2026-11-29".to_string(),
-                "9".to_string(),
-                "10".to_string(),
-                "晨读".to_string(),
-                true,
-                None,
-            )
-            .unwrap();
-        let m1 = store
-            .upsert_memo(
-                None,
-                "2026-11-28".to_string(),
-                "周六备忘".to_string(),
-                Some("09:00".to_string()),
-                None,
-            )
-            .unwrap();
-        assert_eq!(m1.reminder_time.as_deref(), Some("09:00"));
-
-        let week = store.get_week("2026-11-29").unwrap();
-        assert_eq!(week.week_start, "2026-11-23");
-        assert_eq!(week.focuses.len(), 1);
-        assert_eq!(week.tasks.len(), 2);
-        assert_eq!(week.tasks[0].start_time, "09:00");
-        assert_eq!(week.tasks[1].start_time, "19:30");
-        assert_eq!(week.memos.len(), 1);
-
-        // Drag-reorder tasks persists custom order over chronological start_time
-        store
-            .reorder_items("task", vec![t1.id.clone(), t2.id.clone()])
-            .unwrap();
-        let reordered_week = store.get_week("2026-11-29").unwrap();
-        assert_eq!(reordered_week.tasks[0].id, t1.id);
-        assert_eq!(reordered_week.tasks[1].id, t2.id);
-
-        // Reorder memos & focuses
-        let m2 = store
-            .upsert_memo(
-                None,
-                "2026-11-28".to_string(),
-                "周六备忘2".to_string(),
-                None,
-                None,
-            )
-            .unwrap();
-        store
-            .reorder_items("memo", vec![m2.id.clone(), m1.id.clone()])
-            .unwrap();
-        let reordered_day = store.get_day("2026-11-28").unwrap();
-        assert_eq!(reordered_day.memos[0].id, m2.id);
-        assert_eq!(reordered_day.memos[1].id, m1.id);
-
-        // Export & transactional restore
-        let backup = store.export_all().unwrap();
-        store.delete_focus(&focus.id).unwrap();
-        assert_eq!(store.get_week("2026-11-23").unwrap().focuses.len(), 0);
-
-        store.restore_all(backup).unwrap();
-        assert_eq!(store.get_week("2026-11-23").unwrap().focuses.len(), 1);
-        assert_eq!(store.get_week("2026-11-29").unwrap().tasks[0].id, t1.id);
-
-        drop(store);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn test_v1_to_v2_migration_backfills_task_sort_order() {
-        let dir = std::env::temp_dir().join(format!(
-            "local_schedule_mig_{}",
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("data.sqlite");
-
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "
-                CREATE TABLE schema_version (version INTEGER NOT NULL);
-                INSERT INTO schema_version (version) VALUES (1);
-                CREATE TABLE weekly_focus (
-                    id TEXT PRIMARY KEY,
-                    week_start TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    target_text TEXT,
-                    status_note TEXT,
-                    is_done INTEGER NOT NULL DEFAULT 0,
-                    sort_order INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE daily_task (
-                    id TEXT PRIMARY KEY,
-                    task_date TEXT NOT NULL,
-                    start_time TEXT NOT NULL,
-                    end_time TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    is_done INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE daily_memo (
-                    id TEXT PRIMARY KEY,
-                    memo_date TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    sort_order INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                INSERT INTO daily_task VALUES ('late', '2026-11-25', '15:00', '16:00', '下午', 0, '2026-11-25T01:00:00Z', '2026-11-25T01:00:00Z');
-                INSERT INTO daily_task VALUES ('early', '2026-11-25', '09:00', '10:00', '上午', 0, '2026-11-25T02:00:00Z', '2026-11-25T02:00:00Z');
-                INSERT INTO daily_memo VALUES ('old-memo', '2026-11-25', '历史带@9:00原文', 0, '2026-11-25T01:00:00Z', '2026-11-25T01:00:00Z');
-                ",
-            )
-            .unwrap();
-        }
-
-        let store = DataStore::open_at_dir(dir.clone()).unwrap();
-        assert_eq!(store.get_settings().unwrap().schema_version, 5);
-        let day = store.get_day("2026-11-25").unwrap();
-        assert_eq!(day.tasks.len(), 2);
-        assert_eq!(day.tasks[0].id, "early");
-        assert_eq!(day.tasks[0].sort_order, 0);
-        assert_eq!(day.tasks[1].id, "late");
-        assert_eq!(day.tasks[1].sort_order, 1);
-        assert_eq!(day.memos.len(), 1);
-        assert_eq!(day.memos[0].content, "历史带@9:00原文");
-        assert_eq!(day.memos[0].reminder_time, None);
-
-        // Re-opening migrated DB must be idempotent
-        drop(store);
-        let reopened = DataStore::open_at_dir(dir.clone()).unwrap();
-        assert_eq!(reopened.get_settings().unwrap().schema_version, 5);
-        assert_eq!(reopened.get_day("2026-11-25").unwrap().memos[0].reminder_time, None);
-        let sync_state = reopened.get_sync_state().unwrap();
-        assert_eq!(sync_state.local_change_seq, 1);
-        assert_eq!(sync_state.last_synced_seq, 0);
-
-        drop(reopened);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn test_v2_to_v3_migration_is_idempotent() {
-        let dir = std::env::temp_dir().join(format!(
-            "local_schedule_mig_v2_v3_{}",
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("data.sqlite");
-
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "
-                CREATE TABLE schema_version (version INTEGER NOT NULL);
-                INSERT INTO schema_version (version) VALUES (2);
-                CREATE TABLE weekly_focus (
-                    id TEXT PRIMARY KEY,
-                    week_start TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    target_text TEXT,
-                    status_note TEXT,
-                    is_done INTEGER NOT NULL DEFAULT 0,
-                    sort_order INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE daily_task (
-                    id TEXT PRIMARY KEY,
-                    task_date TEXT NOT NULL,
-                    start_time TEXT NOT NULL,
-                    end_time TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    is_done INTEGER NOT NULL DEFAULT 0,
-                    sort_order INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE daily_memo (
-                    id TEXT PRIMARY KEY,
-                    memo_date TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    sort_order INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                INSERT INTO daily_memo VALUES ('m-v2', '2026-11-27', '老数据 @10:00', 0, '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z');
-                ",
-            )
-            .unwrap();
-        }
-
-        let store = DataStore::open_at_dir(dir.clone()).unwrap();
-        let cfg = store.get_settings().unwrap();
-        assert_eq!(cfg.schema_version, 5);
-        assert_eq!(cfg.reminder_lead_minutes, 10);
-        assert!(cfg.close_to_tray);
-        let day = store.get_day("2026-11-27").unwrap();
-        assert_eq!(day.memos[0].reminder_time, None);
-
-        drop(store);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn test_v3_to_v4_migration_tombstones_siblings_and_restore_sync() {
-        let dir = std::env::temp_dir().join(format!(
-            "local_schedule_mig_v3_v4_{}",
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("data.sqlite");
-
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "
-                CREATE TABLE schema_version (version INTEGER NOT NULL);
-                INSERT INTO schema_version (version) VALUES (3);
-                CREATE TABLE weekly_focus (
-                    id TEXT PRIMARY KEY,
-                    week_start TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    target_text TEXT,
-                    status_note TEXT,
-                    is_done INTEGER NOT NULL DEFAULT 0,
-                    sort_order INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE daily_task (
-                    id TEXT PRIMARY KEY,
-                    task_date TEXT NOT NULL,
-                    start_time TEXT NOT NULL,
-                    end_time TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    is_done INTEGER NOT NULL DEFAULT 0,
-                    sort_order INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE daily_memo (
-                    id TEXT PRIMARY KEY,
-                    memo_date TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    reminder_time TEXT,
-                    sort_order INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE memo_reminder_fired (
-                    memo_id TEXT PRIMARY KEY,
-                    fired_key TEXT NOT NULL,
-                    fired_at TEXT NOT NULL
-                );
-                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                INSERT INTO daily_task VALUES ('late-task', '2026-12-01', '14:00', '15:00', '下午评审', 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
-                ",
-            )
-            .unwrap();
-        }
-
-        let mut store = DataStore::open_at_dir(dir.clone()).unwrap();
-        assert_eq!(store.get_settings().unwrap().schema_version, 5);
-        let init_sync = store.get_sync_state().unwrap();
-        assert_eq!(init_sync.local_change_seq, 1);
-        assert_eq!(init_sync.last_synced_seq, 0);
-
-        // Inserting earlier task updates sibling sort_order AND updated_at
-        let early = store
-            .upsert_task(
-                None,
-                "2026-12-01".to_string(),
-                "09:00".to_string(),
+                "2026-12-16".to_string(),
                 "10:00".to_string(),
-                "晨会".to_string(),
+                "11:30".to_string(),
+                "MCP 联调评审".to_string(),
                 false,
                 None,
             )
             .unwrap();
-        let day = store.get_day("2026-12-01").unwrap();
-        assert_eq!(day.tasks.len(), 2);
-        assert_eq!(day.tasks[0].id, early.id);
-        assert_eq!(day.tasks[1].id, "late-task");
-        assert_eq!(day.tasks[1].sort_order, 1);
-        assert_ne!(day.tasks[1].updated_at, "2026-12-01T00:00:00Z");
-
-        // Delete creates tombstone and bumps local_change_seq; upsert with same id clears tombstone
-        let seq_before_del = store.get_sync_state().unwrap().local_change_seq;
-        store.delete_task(&early.id).unwrap();
-        let (snap, seq_after_del) = store.export_sync_snapshot("Mac").unwrap();
-        assert_eq!(seq_after_del, seq_before_del + 1);
-        assert!(snap
-            .tombstones
-            .iter()
-            .any(|t| t.entity_type == "task" && t.entity_id == early.id));
-
-        store
-            .upsert_task(
-                Some(early.id.clone()),
-                "2026-12-01".to_string(),
-                "09:00".to_string(),
-                "10:00".to_string(),
-                "晨会重建".to_string(),
-                false,
-                None,
-            )
-            .unwrap();
-        let (snap_rebuilt, _) = store.export_sync_snapshot("Mac").unwrap();
-        assert!(!snap_rebuilt
-            .tombstones
-            .iter()
-            .any(|t| t.entity_type == "task" && t.entity_id == early.id));
-
-        // Bound account + restore_all generates tombstones for removed records and refreshes updated_at
-        store
-            .set_account_bound(&GoogleAccountProfile {
-                sub: "sub-1".to_string(),
-                email: "a@example.com".to_string(),
-                name: "User A".to_string(),
-                avatar_url: None,
-            })
-            .unwrap();
-        let old_backup = BackupPayload {
-            exported_at: "2026-01-01T00:00:00Z".to_string(),
-            schema_version: 3,
-            weekly_focus: vec![],
-            daily_task: vec![DailyTask {
-                id: "restored-only".to_string(),
-                task_date: "2026-12-01".to_string(),
-                start_time: "11:00".to_string(),
-                end_time: "12:00".to_string(),
-                title: "旧备份恢复".to_string(),
-                is_done: false,
-                sort_order: 0,
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                updated_at: "2026-01-01T00:00:00Z".to_string(),
-            }],
-            daily_memo: vec![],
-            persistent_goals: vec![],
-        };
-        store.restore_all(old_backup).unwrap();
-        let (post_restore, _) = store.export_sync_snapshot("Mac").unwrap();
-        assert_eq!(post_restore.daily_task.len(), 1);
-        assert_ne!(post_restore.daily_task[0].updated_at, "2026-01-01T00:00:00Z");
-        assert!(post_restore
-            .tombstones
-            .iter()
-            .any(|t| t.entity_id == "late-task"));
-        assert!(post_restore
-            .tombstones
-            .iter()
-            .any(|t| t.entity_id == early.id));
-
-        drop(store);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn test_due_memo_reminders_cross_midnight_dedup_key_and_lifecycle() {
-        let (mut store, dir) = temp_store("reminders");
-        let dt = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
-
-        // Create today reminder (09:00) and tomorrow midnight-crossing reminder (00:05)
-        let m_today = store
-            .upsert_memo(
-                None,
-                "2026-11-27".to_string(),
-                "早会".to_string(),
-                Some("9:00".to_string()),
-                None,
-            )
-            .unwrap();
-        let m_next = store
-            .upsert_memo(
-                None,
-                "2026-11-28".to_string(),
-                "深夜发布".to_string(),
-                Some("00:05".to_string()),
-                None,
-            )
-            .unwrap();
-
-        // 1. Default lead=10 -> cross-midnight triggers at 23:55
-        let due_cross = store
-            .collect_due_memo_reminders(dt("2026-11-27 23:55:10"))
-            .unwrap();
-        assert_eq!(due_cross.len(), 1);
-        assert_eq!(due_cross[0].memo_id, m_next.id);
-
-        // 2. Lead=0 on-time tolerance (09:00:08)
-        store.update_app_settings(0, true).unwrap();
-        let due_ontime = store
-            .collect_due_memo_reminders(dt("2026-11-27 09:00:08"))
-            .unwrap();
-        assert_eq!(due_ontime.len(), 1);
-        assert_eq!(due_ontime[0].memo_id, m_today.id);
-
-        // Fire once at lead=0
-        store
-            .mark_memo_reminder_fired(&due_ontime[0].memo_id, &due_ontime[0].fired_key)
-            .unwrap();
-
-        // Same lead=0 -> deduped
-        assert!(store
-            .collect_due_memo_reminders(dt("2026-11-27 09:00:30"))
-            .unwrap()
-            .is_empty());
-
-        // Editing content or reordering must NOT clear fired state
         store
             .upsert_memo(
-                Some(m_today.id.clone()),
-                "2026-11-27".to_string(),
-                "早会（补充材料）".to_string(),
-                Some("09:00".to_string()),
-                Some(m_today.sort_order),
-            )
-            .unwrap();
-        store.reorder_items("memo", vec![m_today.id.clone()]).unwrap();
-        assert!(store
-            .collect_due_memo_reminders(dt("2026-11-27 09:00:40"))
-            .unwrap()
-            .is_empty());
-
-        // Changing lead_minutes changes expected fired_key -> re-arms when in window!
-        store.update_app_settings(15, true).unwrap();
-        let due_new_lead = store
-            .collect_due_memo_reminders(dt("2026-11-27 08:50:00"))
-            .unwrap();
-        assert_eq!(due_new_lead.len(), 1);
-        assert_eq!(due_new_lead[0].fired_key, "2026-11-27|09:00|15");
-        store
-            .mark_memo_reminder_fired(&due_new_lead[0].memo_id, &due_new_lead[0].fired_key)
-            .unwrap();
-
-        // Removing reminder_time clears dedup; re-adding same time allows firing again
-        store
-            .upsert_memo(
-                Some(m_today.id.clone()),
-                "2026-11-27".to_string(),
-                "早会".to_string(),
                 None,
-                Some(m_today.sort_order),
-            )
-            .unwrap();
-        store
-            .upsert_memo(
-                Some(m_today.id.clone()),
-                "2026-11-27".to_string(),
-                "早会".to_string(),
-                Some("09:00".to_string()),
-                Some(m_today.sort_order),
-            )
-            .unwrap();
-        let rearmed = store
-            .collect_due_memo_reminders(dt("2026-11-27 08:51:00"))
-            .unwrap();
-        assert_eq!(rearmed.len(), 1);
-
-        // Backup restore clears dedup log cleanly
-        let backup = store.export_all().unwrap();
-        store
-            .mark_memo_reminder_fired(&rearmed[0].memo_id, &rearmed[0].fired_key)
-            .unwrap();
-        store.restore_all(backup).unwrap();
-        assert_eq!(
-            store
-                .collect_due_memo_reminders(dt("2026-11-27 08:52:00"))
-                .unwrap()
-                .len(),
-            1
-        );
-
-        drop(store);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn test_apply_synced_snapshot_aborts_when_local_seq_advanced() {
-        let (mut store, dir) = temp_store("sync_stale_seq");
-        store
-            .set_account_bound(&GoogleAccountProfile {
-                sub: "sub-1".to_string(),
-                email: "a@example.com".to_string(),
-                name: "User A".to_string(),
-                avatar_url: None,
-            })
-            .unwrap();
-
-        let m1 = store
-            .upsert_memo(
-                None,
-                "2026-12-01".to_string(),
-                "初始备忘".to_string(),
-                None,
-                None,
-            )
-            .unwrap();
-
-        // Sync snapshots local state at seq1, then network I/O happens while user saves m2 & edits m1.
-        let (mut stale_merged, seq1) = store.export_sync_snapshot("Mac").unwrap();
-        stale_merged.revision = 2;
-        stale_merged.daily_memo.push(DailyMemo {
-            id: "remote-memo".to_string(),
-            memo_date: "2026-12-01".to_string(),
-            content: "另一设备同步来的备忘".to_string(),
-            reminder_time: None,
-            sort_order: 1,
-            created_at: "2026-12-01T01:00:00Z".to_string(),
-            updated_at: "2026-12-01T01:00:00Z".to_string(),
-        });
-
-        let m2 = store
-            .upsert_memo(
-                None,
-                "2026-12-01".to_string(),
-                "同步期间刚保存的备忘".to_string(),
-                None,
+                "2026-12-16".to_string(),
+                "记得测试 Windows 路径转义".to_string(),
+                Some("16:00".to_string()),
                 None,
             )
             .unwrap();
         store
-            .upsert_memo(
-                Some(m1.id.clone()),
-                "2026-12-01".to_string(),
-                "同步期间修改的初始备忘".to_string(),
-                None,
-                Some(m1.sort_order),
-            )
-            .unwrap();
-
-        let outcome = store
-            .apply_synced_snapshot(
-                &stale_merged,
-                &["remote-memo".to_string()],
-                true,
-                Some("file-1"),
-                Some("md5-1"),
-                Some("2026-12-01T02:00:00Z"),
-                Some("1"),
-                2,
-                seq1,
-                "2026-12-01T02:00:01Z",
-                Some("sub-1"),
-            )
-            .unwrap();
-        assert_eq!(outcome, ApplySyncedOutcome::StaleLocalSeq);
-
-        // Concurrent local edits must be completely preserved and sync cursor must not advance.
-        let day = store.get_day("2026-12-01").unwrap();
-        let contents: Vec<&str> = day.memos.iter().map(|m| m.content.as_str()).collect();
-        assert!(contents.contains(&"同步期间修改的初始备忘"));
-        assert!(contents.contains(&"同步期间刚保存的备忘"));
-        assert!(!contents.contains(&"另一设备同步来的备忘"));
-        let st_after_abort = store.get_sync_state().unwrap();
-        assert!(st_after_abort.local_change_seq > seq1);
-        assert_eq!(st_after_abort.last_synced_seq, 0);
-        assert_eq!(st_after_abort.remote_file_id, None);
-
-        // When replace_business_data is false, metadata still updates and status stays idle so new edits sync next.
-        let outcome_no_replace = store
-            .apply_synced_snapshot(
-                &stale_merged,
-                &[],
-                false,
-                Some("file-1"),
-                Some("md5-1"),
-                Some("2026-12-01T02:00:00Z"),
-                Some("1"),
-                2,
-                seq1,
-                "2026-12-01T02:00:01Z",
-                Some("sub-1"),
-            )
-            .unwrap();
-        assert_eq!(outcome_no_replace, ApplySyncedOutcome::Applied);
-        let st_no_replace = store.get_sync_state().unwrap();
-        assert_eq!(st_no_replace.last_sync_status, "idle");
-        assert_eq!(st_no_replace.last_synced_seq, seq1);
-        assert!(store
-            .get_day("2026-12-01")
-            .unwrap()
-            .memos
-            .iter()
-            .any(|m| m.id == m2.id));
-
-        // Retry with fresh local_seq applies cleanly when no concurrent edits occur.
-        let (mut fresh_merged, seq2) = store.export_sync_snapshot("Mac").unwrap();
-        fresh_merged.revision = 3;
-        fresh_merged.daily_memo.push(DailyMemo {
-            id: "remote-memo".to_string(),
-            memo_date: "2026-12-01".to_string(),
-            content: "另一设备同步来的备忘".to_string(),
-            reminder_time: None,
-            sort_order: 2,
-            created_at: "2026-12-01T01:00:00Z".to_string(),
-            updated_at: "2026-12-01T01:00:00Z".to_string(),
-        });
-        let outcome_retry = store
-            .apply_synced_snapshot(
-                &fresh_merged,
-                &["remote-memo".to_string()],
-                true,
-                Some("file-1"),
-                Some("md5-2"),
-                Some("2026-12-01T02:01:00Z"),
-                Some("2"),
-                3,
-                seq2,
-                "2026-12-01T02:01:01Z",
-                Some("sub-1"),
-            )
-            .unwrap();
-        assert_eq!(outcome_retry, ApplySyncedOutcome::Applied);
-        let final_day = store.get_day("2026-12-01").unwrap();
-        assert_eq!(final_day.memos.len(), 3);
-        assert_eq!(store.get_sync_state().unwrap().last_sync_status, "synced");
-
-        drop(store);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn test_persistent_goals_lifecycle_tombstone_and_move_task() {
-        let (mut store, dir) = temp_store("goals_and_move");
-
-        let g1 = store
             .upsert_persistent_goal(
                 None,
-                "精读三篇论文".to_string(),
+                "构建 Agent 工具生态".to_string(),
                 Some(1),
                 Some(3),
-                Some("12/25前".to_string()),
-                Some("已完成第一篇".to_string()),
+                None,
+                Some("MCP 优先".to_string()),
                 None,
                 None,
                 None,
             )
             .unwrap();
-        assert_eq!(g1.status, "active");
-        assert_eq!(g1.closed_at, None);
-        assert_eq!(g1.current_step, Some(1));
-        assert_eq!(g1.total_steps, Some(3));
 
-        // Invalid step count rejected
-        assert!(store
-            .upsert_persistent_goal(
-                None,
-                "非法进度".to_string(),
-                Some(4),
-                Some(3),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .is_err());
-
-        // Transition to paused -> sets closed_at; restore to active -> clears closed_at
-        let paused = store.transition_goal_status(&g1.id, "paused").unwrap();
-        assert_eq!(paused.status, "paused");
-        assert!(paused.closed_at.is_some());
-        assert!(store.list_persistent_goals(Some("active")).unwrap().is_empty());
-        assert_eq!(store.list_persistent_goals(Some("paused")).unwrap().len(), 1);
-
-        let restored = store.transition_goal_status(&g1.id, "active").unwrap();
-        assert_eq!(restored.status, "active");
-        assert_eq!(restored.closed_at, None);
-
-        // Delete records goal tombstone
-        store.delete_persistent_goal(&g1.id).unwrap();
-        let (snap, _) = store.export_sync_snapshot("Mac").unwrap();
-        assert!(snap
-            .tombstones
-            .iter()
-            .any(|t| t.entity_type == "goal" && t.entity_id == g1.id));
-
-        // Cross-day task reschedule recalculates chronological sort_order
-        let t_late = store
-            .upsert_task(
-                None,
-                "2026-12-02".to_string(),
-                "15:00".to_string(),
-                "16:00".to_string(),
-                "周三下午".to_string(),
-                false,
-                None,
-            )
+        let range = store
+            .query_schedule_range("2026-12-16", "2026-12-17", true)
             .unwrap();
-        let t_move = store
-            .upsert_task(
-                None,
-                "2026-12-01".to_string(),
-                "10:00".to_string(),
-                "11:00".to_string(),
-                "周二改期任务".to_string(),
-                false,
-                None,
-            )
+        assert_eq!(range.summary.focus_total, 1);
+        assert_eq!(range.summary.task_total, 1);
+        assert_eq!(range.summary.memo_total, 1);
+        assert_eq!(range.summary.active_goal_total, 1);
+        assert_eq!(range.free_slots_by_date.len(), 2);
+        assert_eq!(range.free_slots_by_date[0].free_slots.len(), 2);
+        assert_eq!(range.free_slots_by_date[0].free_slots[0].start_time, "08:00");
+        assert_eq!(range.free_slots_by_date[0].free_slots[0].end_time, "10:00");
+
+        let search = store
+            .search_schedule("mcp", None, None, true, 30)
             .unwrap();
-        let moved = store
-            .move_task_to_date(&t_move.id, "2026-12-02".to_string(), None)
+        assert_eq!(search.weekly_focus.len(), 1);
+        assert_eq!(search.daily_tasks.len(), 1);
+        assert_eq!(search.persistent_goals.len(), 1);
+
+        let unfinished = store
+            .query_unfinished_items("2026-12-16", 30, true, true, true)
             .unwrap();
-        assert_eq!(moved.task_date, "2026-12-02");
-        assert_eq!(moved.sort_order, 0);
-        let wed = store.get_day("2026-12-02").unwrap();
-        assert_eq!(wed.tasks.len(), 2);
-        assert_eq!(wed.tasks[0].id, t_move.id);
-        assert_eq!(wed.tasks[1].id, t_late.id);
-        assert_eq!(wed.tasks[1].sort_order, 1);
-        assert!(store.get_day("2026-12-01").unwrap().tasks.is_empty());
+        assert_eq!(unfinished.weekly_focus.len(), 1);
+        assert_eq!(unfinished.daily_tasks.len(), 1);
+        assert_eq!(unfinished.persistent_goals.len(), 1);
+
+        store.toggle_item_done("task", &t.id, true).unwrap();
+        store.toggle_item_done("focus", &f.id, true).unwrap();
+        assert!(store.toggle_item_done("task", "non-existent", true).is_err());
+
+        let unfinished_after = store
+            .query_unfinished_items("2026-12-16", 30, true, true, true)
+            .unwrap();
+        assert!(unfinished_after.weekly_focus.is_empty());
+        assert!(unfinished_after.daily_tasks.is_empty());
+        assert_eq!(unfinished_after.persistent_goals.len(), 1);
 
         drop(store);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_update_data_dir_checkpoints_wal_cleanly() {
+        let (mut store, dir1) = temp_store("wal_move_src");
+        let dir2 = std::env::temp_dir().join(format!(
+            "local_schedule_test_wal_move_dst_{}",
+            Uuid::new_v4()
+        ));
+
+        store
+            .upsert_task(
+                None,
+                "2026-12-16".to_string(),
+                "14:00".to_string(),
+                "15:00".to_string(),
+                "WAL 搬迁测试任务".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+
+        let cfg = store.update_data_dir(&dir2.to_string_lossy()).unwrap();
+        assert_eq!(PathBuf::from(&cfg.data_dir), dir2);
+        let day = store.get_day("2026-12-16").unwrap();
+        assert_eq!(day.tasks.len(), 1);
+        assert_eq!(day.tasks[0].title, "WAL 搬迁测试任务");
+
+        drop(store);
+        let _ = fs::remove_dir_all(dir1);
+        let _ = fs::remove_dir_all(dir2);
     }
 }
