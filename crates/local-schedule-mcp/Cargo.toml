@@ -1,6 +1,6 @@
 [package]
 name = "local-schedule-mcp"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "Local stdio MCP server for LocalSchedule"
 

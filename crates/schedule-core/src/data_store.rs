@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, NaiveDate, NaiveDateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use uuid::Uuid;
 
 use crate::core_schedule::{
@@ -39,6 +39,11 @@ impl DataStore {
     pub fn initialize_with_override(override_dir: Option<&str>) -> Result<Self, String> {
         let data_dir = Self::resolve_data_dir(override_dir)?;
         Self::open_at_dir(data_dir)
+    }
+
+    pub fn initialize_readonly_with_override(override_dir: Option<&str>) -> Result<Self, String> {
+        let data_dir = Self::resolve_data_dir(override_dir)?;
+        Self::open_readonly_at_dir(data_dir)
     }
 
     pub fn resolve_data_dir(override_dir: Option<&str>) -> Result<PathBuf, String> {
@@ -92,7 +97,80 @@ impl DataStore {
             known_local_seq: 0,
         };
         store.run_migrations()?;
-        store.upsert_setting("data_dir", &store.data_dir.to_string_lossy())?;
+        let dir_str = store.data_dir.to_string_lossy().to_string();
+        if store.read_setting("data_dir").as_deref() != Some(dir_str.as_str()) {
+            store.upsert_setting("data_dir", &dir_str)?;
+        }
+        store.refresh_known_local_seq();
+        Ok(store)
+    }
+
+    /// Opens an existing SQLite database strictly in read-only mode without creating directories,
+    /// running schema migrations, changing WAL journal mode, or writing to `settings`.
+    /// Falls back to SQLite `immutable=1` URI when the parent directory is strictly read-only
+    /// and prevents WAL `-shm` file creation.
+    pub fn open_readonly_at_dir(data_dir: PathBuf) -> Result<Self, String> {
+        let db_path = data_dir.join("data.sqlite");
+        if !db_path.exists() {
+            return Err(format!(
+                "未找到本地日程数据库文件 ({})，请先启动「本地日程」桌面客户端初始化数据，或检查 --data-dir 路径",
+                db_path.display()
+            ));
+        }
+
+        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let try_normal_ro = || -> Result<Connection, rusqlite::Error> {
+            let conn = Connection::open_with_flags(&db_path, ro_flags)?;
+            conn.execute_batch(
+                "
+                PRAGMA query_only = ON;
+                PRAGMA busy_timeout = 5000;
+                ",
+            )?;
+            conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?;
+            Ok(conn)
+        };
+
+        let conn = match try_normal_ro() {
+            Ok(c) => c,
+            Err(primary_err) => {
+                let uri = build_sqlite_readonly_immutable_uri(&db_path);
+                let uri_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                match Connection::open_with_flags(&uri, uri_flags).and_then(|c| {
+                    c.execute_batch(
+                        "
+                        PRAGMA query_only = ON;
+                        PRAGMA busy_timeout = 5000;
+                        ",
+                    )?;
+                    c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .optional()?;
+                    Ok(c)
+                }) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return Err(format_dir_access_error(
+                            "以只读模式打开数据库失败",
+                            &db_path,
+                            &primary_err.to_string(),
+                        ));
+                    }
+                }
+            }
+        };
+
+        let mut store = Self {
+            data_dir,
+            conn,
+            known_local_seq: 0,
+        };
         store.refresh_known_local_seq();
         Ok(store)
     }
@@ -2798,6 +2876,24 @@ fn format_dir_access_error(prefix: &str, path: &Path, err_msg: &str) -> String {
     }
 }
 
+fn build_sqlite_readonly_immutable_uri(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let mut escaped = String::with_capacity(normalized.len() + 16);
+    for ch in normalized.chars() {
+        match ch {
+            '%' => escaped.push_str("%25"),
+            '?' => escaped.push_str("%3F"),
+            '#' => escaped.push_str("%23"),
+            _ => escaped.push(ch),
+        }
+    }
+    if escaped.starts_with('/') {
+        format!("file://{}?mode=ro&immutable=1", escaped)
+    } else {
+        format!("file:///{}?mode=ro&immutable=1", escaped)
+    }
+}
+
 fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~" {
         return dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw));
@@ -3061,5 +3157,62 @@ mod tests {
         drop(store);
         let _ = fs::remove_dir_all(dir1);
         let _ = fs::remove_dir_all(dir2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_readonly_open_works_on_readonly_db_and_readonly_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (mut store, dir) = temp_store("readonly_db");
+        store
+            .upsert_task(
+                None,
+                "2026-12-16".to_string(),
+                "09:30".to_string(),
+                "10:30".to_string(),
+                "只读测试待办".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_persistent_goal(
+                None,
+                "只读测试目标".to_string(),
+                Some(1),
+                Some(2),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        drop(store);
+
+        // Remove exports dir and lock down permissions on db file and directory
+        let _ = fs::remove_dir_all(dir.join("exports"));
+        let db_path = dir.join("data.sqlite");
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let ro_store = DataStore::open_readonly_at_dir(dir.clone()).unwrap();
+        let range = ro_store
+            .query_schedule_range("2026-12-16", "2026-12-16", true)
+            .unwrap();
+        assert_eq!(range.daily_tasks.len(), 1);
+        assert_eq!(range.daily_tasks[0].title, "只读测试待办");
+        assert_eq!(range.active_goals.as_ref().unwrap().len(), 1);
+
+        let search = ro_store.search_schedule("只读", None, None, true, 10).unwrap();
+        assert_eq!(search.daily_tasks.len(), 1);
+        assert_eq!(search.persistent_goals.len(), 1);
+        drop(ro_store);
+
+        // Restore permissions before cleanup
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(dir);
     }
 }

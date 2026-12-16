@@ -146,31 +146,70 @@ impl McpServer {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
+        let is_readonly_tool = matches!(
+            name,
+            "get_schedule_range"
+                | "search_schedule"
+                | "get_unfinished_items"
+                | "list_persistent_goals"
+        );
+        let is_write_tool = matches!(
+            name,
+            "upsert_weekly_focus"
+                | "upsert_daily_task"
+                | "move_daily_task"
+                | "upsert_daily_memo"
+                | "upsert_persistent_goal"
+                | "transition_goal_status"
+                | "toggle_item_done"
+                | "delete_item"
+        );
+
+        if !is_readonly_tool && !is_write_tool {
+            return json_rpc_error(id, -32602, &format!("未知工具: {}", name));
+        }
+
         // Open a short-lived DataStore per call so long-running Agent processes never hold
         // SQLite file handles across desktop `update_data_dir` relocations.
-        let mut store = match DataStore::initialize_with_override(self.data_dir_override.as_deref())
-        {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("[local-schedule-mcp] 打开本地数据库失败: {}", err);
-                return json_rpc_result(id, tool_error_payload(json!({ "error": err })));
+        // Read-only tools use a strictly read-only SQLite connection so sandboxed/read-only
+        // Agents never fail on directory creation, migrations, or settings writes.
+        let result = if is_readonly_tool {
+            let store = match DataStore::initialize_readonly_with_override(
+                self.data_dir_override.as_deref(),
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("[local-schedule-mcp] 只读打开本地数据库失败: {}", err);
+                    return json_rpc_result(id, tool_error_payload(json!({ "error": err })));
+                }
+            };
+            match name {
+                "get_schedule_range" => self.tool_get_schedule_range(&store, &args),
+                "search_schedule" => self.tool_search_schedule(&store, &args),
+                "get_unfinished_items" => self.tool_get_unfinished_items(&store, &args),
+                "list_persistent_goals" => self.tool_list_persistent_goals(&store, &args),
+                _ => unreachable!(),
             }
-        };
-
-        let result = match name {
-            "get_schedule_range" => self.tool_get_schedule_range(&store, &args),
-            "search_schedule" => self.tool_search_schedule(&store, &args),
-            "get_unfinished_items" => self.tool_get_unfinished_items(&store, &args),
-            "list_persistent_goals" => self.tool_list_persistent_goals(&store, &args),
-            "upsert_weekly_focus" => self.tool_upsert_weekly_focus(&mut store, &args),
-            "upsert_daily_task" => self.tool_upsert_daily_task(&mut store, &args),
-            "move_daily_task" => self.tool_move_daily_task(&mut store, &args),
-            "upsert_daily_memo" => self.tool_upsert_daily_memo(&mut store, &args),
-            "upsert_persistent_goal" => self.tool_upsert_persistent_goal(&mut store, &args),
-            "transition_goal_status" => self.tool_transition_goal_status(&mut store, &args),
-            "toggle_item_done" => self.tool_toggle_item_done(&mut store, &args),
-            "delete_item" => self.tool_delete_item(&mut store, &args),
-            _ => return json_rpc_error(id, -32602, &format!("未知工具: {}", name)),
+        } else {
+            let mut store =
+                match DataStore::initialize_with_override(self.data_dir_override.as_deref()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("[local-schedule-mcp] 打开本地数据库失败: {}", err);
+                        return json_rpc_result(id, tool_error_payload(json!({ "error": err })));
+                    }
+                };
+            match name {
+                "upsert_weekly_focus" => self.tool_upsert_weekly_focus(&mut store, &args),
+                "upsert_daily_task" => self.tool_upsert_daily_task(&mut store, &args),
+                "move_daily_task" => self.tool_move_daily_task(&mut store, &args),
+                "upsert_daily_memo" => self.tool_upsert_daily_memo(&mut store, &args),
+                "upsert_persistent_goal" => self.tool_upsert_persistent_goal(&mut store, &args),
+                "transition_goal_status" => self.tool_transition_goal_status(&mut store, &args),
+                "toggle_item_done" => self.tool_toggle_item_done(&mut store, &args),
+                "delete_item" => self.tool_delete_item(&mut store, &args),
+                _ => unreachable!(),
+            }
         };
 
         match result {
@@ -617,6 +656,12 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_schedule_range",
             "description": "查询指定日期区间内的周重点、日待办、日备忘、可选活跃跨周目标、统计摘要及每日 08:00-22:00 空闲时段（freeSlots），最大跨度 62 天。",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -630,6 +675,12 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "search_schedule",
             "description": "按关键词检索周重点、日待办、日备忘及跨周目标（大小写不敏感）。",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -645,6 +696,12 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_unfinished_items",
             "description": "汇总截止指定日期前尚未完成的周重点、日待办以及进行中/暂搁的跨周目标，便于顺延与复盘。",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -659,6 +716,12 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "list_persistent_goals",
             "description": "列出跨周目标（可按 active / paused / done / dropped 状态过滤）。",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1134,6 +1197,126 @@ mod tests {
         assert!(!err);
         assert!(memo_cleared["reminderTime"].is_null());
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_readonly_mcp_tools_succeed_on_readonly_db_and_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (server, dir) = temp_mcp_server("readonly_mcp");
+
+        // Seed sample schedule records while writable
+        let (err, _) = call_tool(
+            &server,
+            "upsert_weekly_focus",
+            json!({
+                "weekStart": "2026-12-16",
+                "title": "只读复测重点",
+                "targetText": "周五前"
+            }),
+        );
+        assert!(!err);
+
+        let (err, _) = call_tool(
+            &server,
+            "upsert_daily_task",
+            json!({
+                "taskDate": "2026-12-16",
+                "startTime": "14:00",
+                "endTime": "15:00",
+                "title": "只读评审会议"
+            }),
+        );
+        assert!(!err);
+
+        let (err, _) = call_tool(
+            &server,
+            "upsert_daily_memo",
+            json!({
+                "memoDate": "2026-12-16",
+                "content": "提交截止材料 @16:00"
+            }),
+        );
+        assert!(!err);
+
+        let (err, _) = call_tool(
+            &server,
+            "upsert_persistent_goal",
+            json!({
+                "title": "长期只读巡检目标"
+            }),
+        );
+        assert!(!err);
+
+        // Remove exports/ and lock both database files and parent directory to read-only
+        let _ = fs::remove_dir_all(dir.join("exports"));
+        for fname in ["data.sqlite", "data.sqlite-wal", "data.sqlite-shm"] {
+            let p = dir.join(fname);
+            if p.exists() {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+            }
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        // All 4 read-only tools must succeed without writing settings or creating directories
+        let (err, range) = call_tool(
+            &server,
+            "get_schedule_range",
+            json!({
+                "startDate": "2026-12-16",
+                "endDate": "2026-12-16",
+                "includeActiveGoals": true
+            }),
+        );
+        assert!(!err, "get_schedule_range failed on readonly db: {}", range);
+        assert_eq!(range["dailyTasks"].as_array().unwrap().len(), 1);
+        assert_eq!(range["dailyMemos"].as_array().unwrap().len(), 1);
+        assert_eq!(range["weeklyFocus"].as_array().unwrap().len(), 1);
+        assert_eq!(range["activeGoals"].as_array().unwrap().len(), 1);
+
+        let (err, search) = call_tool(
+            &server,
+            "search_schedule",
+            json!({ "query": "只读" }),
+        );
+        assert!(!err, "search_schedule failed on readonly db: {}", search);
+        assert!(search["totalMatches"].as_u64().unwrap() >= 3);
+
+        let (err, unfinished) = call_tool(
+            &server,
+            "get_unfinished_items",
+            json!({ "beforeDate": "2026-12-17", "daysBack": 7 }),
+        );
+        assert!(!err, "get_unfinished_items failed on readonly db: {}", unfinished);
+        assert_eq!(unfinished["dailyTasks"].as_array().unwrap().len(), 1);
+        assert_eq!(unfinished["weeklyFocus"].as_array().unwrap().len(), 1);
+        assert_eq!(unfinished["persistentGoals"].as_array().unwrap().len(), 1);
+
+        let (err, goals) = call_tool(&server, "list_persistent_goals", json!({}));
+        assert!(!err, "list_persistent_goals failed on readonly db: {}", goals);
+        assert_eq!(goals["count"], 1);
+
+        // Unknown tool returns JSON-RPC -32602 without touching SQLite
+        let unknown_resp = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": { "name": "nonexistent_tool", "arguments": {} }
+            }))
+            .unwrap();
+        assert_eq!(unknown_resp["error"]["code"], -32602);
+
+        // Restore permissions before cleanup
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        for fname in ["data.sqlite", "data.sqlite-wal", "data.sqlite-shm"] {
+            let p = dir.join(fname);
+            if p.exists() {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }
