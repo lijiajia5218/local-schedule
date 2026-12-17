@@ -7,20 +7,13 @@ pub(super) enum Resolution {
     Repair,
 }
 
-fn unchanged(original: &DriveFileMeta, current: &DriveFileMeta) -> bool {
-    original.id == current.id
-        && original.version.is_some()
-        && original.version == current.version
-        && original.md5_checksum == current.md5_checksum
-}
-
 // Read every copy before allowing any write. The first-login probe is read-only.
 pub(super) async fn resolve_duplicates<D, M, U, R>(
     mut files: Vec<DriveFileMeta>,
     mode: Resolution,
     download: impl Fn(String) -> D,
     metadata: impl Fn(String) -> M,
-    upload: impl Fn(String, SyncSnapshotV1) -> U,
+    upload: impl Fn(SyncSnapshotV1) -> U,
     delete: impl Fn(String) -> R,
 ) -> Result<(DriveFileMeta, SyncSnapshotV1), DriveError>
 where
@@ -46,12 +39,13 @@ where
         return Ok((primary, combined));
     }
 
-    if !unchanged(&primary, &metadata(primary.id.clone()).await?) {
+    if !primary.same_version(&metadata(primary.id.clone()).await?) {
         return Err(DriveError::PreconditionFailed("云端主快照已变更，请重试".into()));
     }
-    let updated = upload(primary.id.clone(), combined.clone()).await?;
+    let updated = upload(combined.clone()).await?;
+    files.push(primary);
     for other in files {
-        if other.id == primary.id || !unchanged(&other, &metadata(other.id.clone()).await?) {
+        if other.id == updated.id || !other.same_version(&metadata(other.id.clone()).await?) {
             return Err(DriveError::PreconditionFailed("云端副本已变更，已保留副本，请重试".into()));
         }
         delete(other.id).await?;
@@ -98,11 +92,11 @@ mod tests {
                     || (case == Case::ChangedPrimary && id == "main");
                 Ok(meta(&id, if changed { "2" } else { "1" }))
             },
-            |id: String, snap: SyncSnapshotV1| async move {
+            |snap: SyncSnapshotV1| async move {
                 assert_eq!(snap.daily_memo.len(), 3);
-                log.borrow_mut().push(format!("upload {id}"));
+                log.borrow_mut().push("upload new".to_string());
                 if case == Case::UploadFailed { return Err(DriveError::Offline("offline".into())); }
-                Ok(meta(&id, "2"))
+                Ok(meta("new", "2"))
             },
             |id: String| async move {
                 log.borrow_mut().push(format!("delete {id}"));
@@ -110,6 +104,44 @@ mod tests {
             },
         ).await.map(|(_, snap)| assert_eq!(snap.daily_memo.len(), 3));
         (result, calls.into_inner())
+    }
+
+    #[tokio::test]
+    async fn concurrent_successors_bypass_fast_path_and_merge_both_devices() {
+        let mut left = meta("device-a", "1");
+        left.md5_checksum = Some("cached".into());
+        let right = meta("device-b", "1");
+        let files = vec![left, right];
+        assert!(sole_unchanged_snapshot(&files[..1], "device-a", Some("cached")).is_some());
+        assert!(sole_unchanged_snapshot(&files, "device-a", Some("cached")).is_none());
+        let deleted = RefCell::new(Vec::new());
+        let log = &deleted;
+        let (next, merged) = resolve_duplicates(
+            files, Resolution::Repair,
+            |id| async move {
+                let mut snap = empty_remote_snapshot(&id, "test");
+                snap.revision = 9;
+                snap.daily_memo.push(crate::core_schedule::DailyMemo {
+                    id, memo_date: "2026-12-18".into(), content: "independent".into(),
+                    reminder_time: None, sort_order: 0,
+                    created_at: snap.exported_at.clone(), updated_at: snap.exported_at.clone(),
+                });
+                Ok(snap)
+            },
+            |id| async move {
+                let mut file = meta(&id, "1");
+                if id == "device-a" { file.md5_checksum = Some("cached".into()); }
+                Ok(file)
+            },
+            |snap| async move {
+                assert_eq!(snap.daily_memo.len(), 2);
+                Ok(meta("combined", "1"))
+            },
+            |id| async move { log.borrow_mut().push(id); Ok(()) },
+        ).await.unwrap();
+        assert_eq!(next.id, "combined");
+        assert_eq!(merged.daily_memo.len(), 2);
+        assert_eq!(deleted.into_inner(), ["device-a", "device-b"]);
     }
 
     #[tokio::test]
@@ -126,7 +158,7 @@ mod tests {
         for case in [Case::UploadFailed, Case::ChangedCopy] {
             let (result, calls) = run(Resolution::Repair, case).await;
             assert!(result.is_err());
-            assert_eq!(calls, ["upload main"]);
+            assert_eq!(calls, ["upload new"]);
         }
     }
 
@@ -137,6 +169,6 @@ mod tests {
         assert!(calls.is_empty());
         let (repair, calls) = run(Resolution::Repair, Case::Success).await;
         repair.unwrap();
-        assert_eq!(calls, ["upload main", "delete a", "delete b"]);
+        assert_eq!(calls, ["upload new", "delete a", "delete b", "delete main"]);
     }
 }

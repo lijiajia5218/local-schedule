@@ -1,6 +1,6 @@
 [package]
 name = "schedule-core"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 description = "Core domain models, SQLite storage, and local MCP server for LocalSchedule"
 

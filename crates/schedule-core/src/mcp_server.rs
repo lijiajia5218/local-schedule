@@ -345,6 +345,7 @@ impl McpServer {
         store: &mut DataStore,
         args: &Value,
     ) -> Result<Value, Value> {
+        let tx = store.begin_task_write().map_err(err_json)?;
         let id = optional_str(args, "id");
         let existing = match id.as_deref() {
             Some(eid) => store.get_task_by_id(eid).map_err(err_json)?,
@@ -386,9 +387,9 @@ impl McpServer {
             }
         }
 
-        let saved = store
-            .upsert_task(id, task_date, start_time, end_time, title, is_done, None)
+        let saved = DataStore::upsert_task_tx(&tx, id, task_date, start_time, end_time, title, is_done, None)
             .map_err(err_json)?;
+        tx.commit().map_err(|e| err_json(e.to_string()))?;
         serde_json::to_value(saved).map_err(|e| err_json(e.to_string()))
     }
 
@@ -397,6 +398,7 @@ impl McpServer {
         store: &mut DataStore,
         args: &Value,
     ) -> Result<Value, Value> {
+        let tx = store.begin_task_write().map_err(err_json)?;
         let id = required_str(args, "id")?;
         let target_date = required_str(args, "targetDate")?.to_string();
         let allow_overlap = optional_bool(args, "allowOverlap", false);
@@ -427,9 +429,9 @@ impl McpServer {
             }
         }
 
-        let moved = store
-            .move_task_to_date(id, target_date, None)
+        let moved = DataStore::move_task_to_date_tx(&tx, id, target_date, None)
             .map_err(err_json)?;
+        tx.commit().map_err(|e| err_json(e.to_string()))?;
         serde_json::to_value(moved).map_err(|e| err_json(e.to_string()))
     }
 
@@ -891,6 +893,37 @@ mod tests {
         let text = result["content"][0]["text"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(text).unwrap();
         (is_err, parsed)
+    }
+
+    #[test]
+    fn concurrent_move_and_create_cannot_double_book() {
+        let (server, dir) = temp_mcp_server("concurrent");
+        let task = json!({"taskDate":"2026-12-16","startTime":"10:00","endTime":"11:00","title":"A"});
+        let (err, original) = call_tool(&server, "upsert_daily_task", task.clone());
+        assert!(!err);
+        let barrier = std::sync::Barrier::new(2);
+        let mut create = task;
+        create["taskDate"] = json!("2026-12-17");
+        let change = json!({"id":original["id"],"targetDate":"2026-12-17"});
+        let (a, b) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                barrier.wait();
+                call_tool(&server, "upsert_daily_task", create.clone())
+            });
+            barrier.wait();
+            let moved = call_tool(&server, "move_daily_task", change);
+            (worker.join().unwrap(), moved)
+        });
+        assert_ne!(a.0, b.0);
+        let rejected = if a.0 { a.1 } else { b.1 };
+        assert_eq!(rejected["conflicts"].as_array().unwrap().len(), 1);
+        let store = DataStore::open_at_dir(dir.clone()).unwrap();
+        assert_eq!(store.get_day("2026-12-17").unwrap().tasks.len(), 1);
+        assert_eq!(store.get_local_change_seq().unwrap(), 2);
+        drop(store);
+        create["allowOverlap"] = json!(true);
+        assert!(!call_tool(&server, "upsert_daily_task", create).0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub enum ApplySyncedOutcome {
 pub struct DataStore {
     data_dir: PathBuf,
     conn: Connection,
-    known_local_seq: i64,
+    observed_data_version: i64,
 }
 
 impl DataStore {
@@ -94,14 +94,14 @@ impl DataStore {
         let mut store = Self {
             data_dir,
             conn,
-            known_local_seq: 0,
+            observed_data_version: 0,
         };
         store.run_migrations()?;
         let dir_str = store.data_dir.to_string_lossy().to_string();
         if store.read_setting("data_dir").as_deref() != Some(dir_str.as_str()) {
             store.upsert_setting("data_dir", &dir_str)?;
         }
-        store.refresh_known_local_seq();
+        store.observed_data_version = store.data_version()?;
         Ok(store)
     }
 
@@ -169,9 +169,9 @@ impl DataStore {
         let mut store = Self {
             data_dir,
             conn,
-            known_local_seq: 0,
+            observed_data_version: 0,
         };
-        store.refresh_known_local_seq();
+        store.observed_data_version = store.data_version()?;
         Ok(store)
     }
 
@@ -201,24 +201,20 @@ impl DataStore {
             .map_err(|e| format!("读取 local_change_seq 失败: {}", e))
     }
 
-    /// Checks whether an external process (e.g. `local-schedule-mcp`) advanced `local_change_seq`
-    /// beyond this instance's last known in-process watermark.
-    pub fn poll_external_change_seq(&mut self) -> Result<Option<i64>, String> {
-        let db_seq = self.get_local_change_seq()?;
-        if db_seq > self.known_local_seq {
-            self.known_local_seq = db_seq;
-            Ok(Some(db_seq))
-        } else {
-            Ok(None)
-        }
+    fn data_version(&self) -> Result<i64, String> {
+        self.conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| format!("读取外部变更版本失败: {e}"))
     }
 
-    fn refresh_known_local_seq(&mut self) {
-        if let Ok(seq) = self.get_local_change_seq() {
-            if seq > self.known_local_seq {
-                self.known_local_seq = seq;
-            }
+    // Only commits on other connections change this connection-local value.
+    pub fn poll_external_change_seq(&mut self) -> Result<Option<i64>, String> {
+        let version = self.data_version()?;
+        if version == self.observed_data_version {
+            return Ok(None);
         }
+        let seq = self.get_local_change_seq()?;
+        self.observed_data_version = version;
+        Ok(Some(seq))
     }
 
     fn run_migrations(&mut self) -> Result<(), String> {
@@ -704,7 +700,6 @@ impl DataStore {
         }
         tx.commit()
             .map_err(|e| format!("提交更新设置事务失败: {}", e))?;
-        self.refresh_known_local_seq();
         self.get_settings()
     }
 
@@ -902,7 +897,6 @@ impl DataStore {
                 Self::bump_local_change_seq_tx(&tx)?;
                 tx.commit()
                     .map_err(|e| format!("提交更新周重点状态事务失败: {}", e))?;
-                self.refresh_known_local_seq();
 
                 let item: WeeklyFocus = self
                     .conn
@@ -931,7 +925,6 @@ impl DataStore {
                 Self::bump_local_change_seq_tx(&tx)?;
                 tx.commit()
                     .map_err(|e| format!("提交更新日待办状态事务失败: {}", e))?;
-                self.refresh_known_local_seq();
 
                 let item = self
                     .get_task_by_id(id)?
@@ -1403,7 +1396,6 @@ impl DataStore {
         Self::clear_tombstone_tx(&tx, "focus", &item_id)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交周重点保存事务失败: {}", e))?;
-        self.refresh_known_local_seq();
 
         Ok(WeeklyFocus {
             id: item_id,
@@ -1429,12 +1421,32 @@ impl DataStore {
         Self::record_tombstone_tx(&tx, "focus", id, &now)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交删除周重点事务失败: {}", e))?;
-        self.refresh_known_local_seq();
         Ok(())
+    }
+
+    pub(crate) fn begin_task_write(&self) -> Result<rusqlite::Transaction<'_>, String> {
+        rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("锁定待办写事务失败: {e}"))
     }
 
     pub fn upsert_task(
         &mut self,
+        id: Option<String>,
+        task_date: String,
+        start_time_raw: String,
+        end_time_raw: String,
+        title: String,
+        is_done: bool,
+        sort_order: Option<i64>,
+    ) -> Result<DailyTask, String> {
+        let tx = self.begin_task_write()?;
+        let task = Self::upsert_task_tx(&tx, id, task_date, start_time_raw, end_time_raw, title, is_done, sort_order)?;
+        tx.commit().map_err(|e| format!("提交待办事务失败: {e}"))?;
+        Ok(task)
+    }
+
+    pub(crate) fn upsert_task_tx(
+        tx: &rusqlite::Transaction<'_>,
         id: Option<String>,
         task_date: String,
         start_time_raw: String,
@@ -1458,8 +1470,7 @@ impl DataStore {
 
         let now = Utc::now().to_rfc3339();
         let item_id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let existing: Option<(String, i64)> = self
-            .conn
+        let existing: Option<(String, i64)> = tx
             .query_row(
                 "SELECT created_at, sort_order FROM daily_task WHERE id = ?1",
                 params![&item_id],
@@ -1480,8 +1491,7 @@ impl DataStore {
             (existing_order, Vec::new())
         } else {
             let siblings: Vec<(String, String, i64)> = {
-                let mut stmt = self
-                    .conn
+                let mut stmt = tx
                     .prepare(
                         "SELECT id, start_time, sort_order FROM daily_task
                          WHERE task_date = ?1
@@ -1517,11 +1527,6 @@ impl DataStore {
             (insert_pos as i64, updates)
         };
 
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| format!("开启日任务保存事务失败: {}", e))?;
-
         for (sib_id, target_order) in sibling_updates {
             tx.execute(
                 "UPDATE daily_task SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1555,11 +1560,8 @@ impl DataStore {
         )
         .map_err(|e| format!("保存日任务失败: {}", e))?;
 
-        Self::clear_tombstone_tx(&tx, "task", &item_id)?;
-        Self::bump_local_change_seq_tx(&tx)?;
-        tx.commit().map_err(|e| format!("提交日任务保存事务失败: {}", e))?;
-        self.refresh_known_local_seq();
-
+        Self::clear_tombstone_tx(tx, "task", &item_id)?;
+        Self::bump_local_change_seq_tx(tx)?;
         Ok(DailyTask {
             id: item_id,
             task_date,
@@ -1599,7 +1601,6 @@ impl DataStore {
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit()
             .map_err(|e| format!("提交拖拽排序事务失败: {}", e))?;
-        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -1614,7 +1615,6 @@ impl DataStore {
         Self::record_tombstone_tx(&tx, "task", id, &now)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交删除日任务事务失败: {}", e))?;
-        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -1714,7 +1714,6 @@ impl DataStore {
         Self::clear_tombstone_tx(&tx, "memo", &item_id)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交日备忘保存事务失败: {}", e))?;
-        self.refresh_known_local_seq();
 
         Ok(DailyMemo {
             id: item_id,
@@ -1740,7 +1739,6 @@ impl DataStore {
         Self::record_tombstone_tx(&tx, "memo", id, &now)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交删除日备忘事务失败: {}", e))?;
-        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -1900,7 +1898,6 @@ impl DataStore {
         Self::clear_tombstone_tx(&tx, "goal", &item_id)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交跨周目标保存事务失败: {}", e))?;
-        self.refresh_known_local_seq();
 
         Ok(PersistentGoal {
             id: item_id,
@@ -1957,7 +1954,6 @@ impl DataStore {
         Self::clear_tombstone_tx(&tx, "goal", id)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交目标状态切换事务失败: {}", e))?;
-        self.refresh_known_local_seq();
 
         Ok(PersistentGoal {
             status: next_status.to_string(),
@@ -1982,7 +1978,6 @@ impl DataStore {
         Self::record_tombstone_tx(&tx, "goal", id, &now)?;
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交删除跨周目标事务失败: {}", e))?;
-        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -1992,11 +1987,22 @@ impl DataStore {
         target_date: String,
         target_sort_order: Option<i64>,
     ) -> Result<DailyTask, String> {
+        let tx = self.begin_task_write()?;
+        let task = Self::move_task_to_date_tx(&tx, id, target_date, target_sort_order)?;
+        tx.commit().map_err(|e| format!("提交待办事务失败: {e}"))?;
+        Ok(task)
+    }
+
+    pub(crate) fn move_task_to_date_tx(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        target_date: String,
+        target_sort_order: Option<i64>,
+    ) -> Result<DailyTask, String> {
         NaiveDate::parse_from_str(&target_date, "%Y-%m-%d")
             .map_err(|_| format!("无效目标日期格式「{}」，应为 YYYY-MM-DD", target_date))?;
 
-        let existing: DailyTask = self
-            .conn
+        let existing: DailyTask = tx
             .query_row(
                 "SELECT id, task_date, start_time, end_time, title, is_done, sort_order, created_at, updated_at
                  FROM daily_task WHERE id = ?1",
@@ -2014,8 +2020,7 @@ impl DataStore {
                 (explicit, Vec::new())
             } else {
                 let siblings: Vec<(String, String, i64)> = {
-                    let mut stmt = self
-                        .conn
+                    let mut stmt = tx
                         .prepare(
                             "SELECT id, start_time, sort_order FROM daily_task
                              WHERE task_date = ?1 AND id != ?2
@@ -2049,11 +2054,6 @@ impl DataStore {
                 (insert_pos as i64, updates)
             };
 
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| format!("开启跨天改期事务失败: {}", e))?;
-
         for (sib_id, sib_order) in sibling_updates {
             tx.execute(
                 "UPDATE daily_task SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
@@ -2068,10 +2068,7 @@ impl DataStore {
         )
         .map_err(|e| format!("更新待办日期失败: {}", e))?;
 
-        Self::bump_local_change_seq_tx(&tx)?;
-        tx.commit().map_err(|e| format!("提交跨天改期事务失败: {}", e))?;
-        self.refresh_known_local_seq();
-
+        Self::bump_local_change_seq_tx(tx)?;
         Ok(DailyTask {
             task_date: target_date,
             sort_order: order_val,
@@ -2385,7 +2382,6 @@ impl DataStore {
 
         Self::bump_local_change_seq_tx(&tx)?;
         tx.commit().map_err(|e| format!("提交恢复事务失败: {}", e))?;
-        self.refresh_known_local_seq();
         Ok(())
     }
 
@@ -2768,7 +2764,6 @@ impl DataStore {
         .map_err(|e| format!("更新同步游标失败: {}", e))?;
 
         tx.commit().map_err(|e| format!("提交同步写库事务失败: {}", e))?;
-        self.refresh_known_local_seq();
         Ok(ApplySyncedOutcome::Applied)
     }
 }
@@ -2926,10 +2921,22 @@ mod tests {
     }
 
     #[test]
+    fn local_commit_does_not_mask_external_change_before_poll() {
+        let (mut desktop, dir) = temp_store("interleaved");
+        let mut agent = DataStore::open_at_dir(dir.clone()).unwrap();
+        agent.upsert_memo(None, "2026-12-18".into(), "external".into(), None, None).unwrap();
+        desktop.upsert_memo(None, "2026-12-19".into(), "local".into(), None, None).unwrap();
+        assert_eq!(desktop.poll_external_change_seq().unwrap(), Some(2));
+        assert_eq!(desktop.poll_external_change_seq().unwrap(), None);
+        drop((agent, desktop));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_wal_dual_connection_and_external_seq_detection() {
         let (mut desktop, dir) = temp_store("wal_dual");
 
-        // In-process write updates known_local_seq -> poll_external_change_seq returns None
+        // In-process writes do not change data_version -> poll_external_change_seq returns None
         desktop
             .upsert_task(
                 None,

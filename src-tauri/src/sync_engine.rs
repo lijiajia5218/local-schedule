@@ -116,6 +116,15 @@ fn empty_remote_snapshot(device_id: &str, device_name: &str) -> SyncSnapshotV1 {
     }
 }
 
+fn sole_unchanged_snapshot<'a>(
+    files: &'a [DriveFileMeta], id: &str, checksum: Option<&str>,
+) -> Option<&'a DriveFileMeta> {
+    match files {
+        [only] if only.id == id && checksum.is_some() && only.md5_checksum.as_deref() == checksum => Some(only),
+        _ => None,
+    }
+}
+
 pub struct SyncEngine {
     store: Arc<Mutex<DataStore>>,
     auth: Arc<AuthManager>,
@@ -439,12 +448,11 @@ impl SyncEngine {
                     async move { drive.get_file_metadata(&tok, &id).await }
                 }).await
             },
-            |id: String, snap: SyncSnapshotV1| async move {
+            |snap: SyncSnapshotV1| async move {
                 self.with_drive_auth(app, account_sub, |tok| {
-                    let id = id.clone();
                     let snap = snap.clone();
                     let drive = self.drive.clone();
-                    async move { drive.update_snapshot(&tok, &id, &snap).await }
+                    async move { drive.create_snapshot(&tok, &snap).await }
                 }).await
             },
             |id: String| async move {
@@ -609,12 +617,12 @@ impl SyncEngine {
                         upload_snap.exported_at = now_str.clone();
                         let meta = match remote_opt {
                             Some((existing_meta, _)) => {
-                                let fid = existing_meta.id;
+                                let fid = existing_meta;
                                 self.with_drive_auth(app, Some(&account_sub), |tok| {
                                     let drive = self.drive.clone();
                                     let fid = fid.clone();
                                     let snap = upload_snap.clone();
-                                    async move { drive.update_snapshot(&tok, &fid, &snap).await }
+                                    async move { drive.replace_snapshot(&tok, &fid, &snap).await }
                                 })
                                 .await
                                 .map_err(|e| self.handle_drive_error(app, &e))?
@@ -649,13 +657,13 @@ impl SyncEngine {
                         Some((meta, remote_snap)) => {
                             let merged = merge_snapshots(&local_snap, &remote_snap, Utc::now());
                             let (uploaded_meta, pushed) = if merged.need_push {
-                                let fid = meta.id.clone();
+                                let fid = meta.clone();
                                 let up = self
                                     .with_drive_auth(app, Some(&account_sub), |tok| {
                                         let drive = self.drive.clone();
                                         let fid = fid.clone();
                                         let snap = merged.snapshot.clone();
-                                        async move { drive.update_snapshot(&tok, &fid, &snap).await }
+                                        async move { drive.replace_snapshot(&tok, &fid, &snap).await }
                                     })
                                     .await
                                     .map_err(|e| self.handle_drive_error(app, &e))?;
@@ -813,20 +821,18 @@ impl SyncEngine {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "尚未登录 Google 账号".to_string())?;
 
-        // Fast-path: if we already track remote_file_id and local has no pending changes, check metadata only
+        // Checking only the remembered ID would miss a concurrent sibling.
         if let Some(ref fid) = state.remote_file_id {
             if state.local_change_seq == state.last_synced_seq {
-                let fid_c = fid.clone();
                 match self
                     .with_drive_auth(app, Some(&account_sub), |tok| {
                         let drive = self.drive.clone();
-                        let fid_c = fid_c.clone();
-                        async move { drive.get_file_metadata(&tok, &fid_c).await }
+                        async move { drive.find_snapshot_files(&tok).await }
                     })
                     .await
                 {
-                    Ok(meta) => {
-                        if meta.md5_checksum.is_some() && meta.md5_checksum == state.remote_md5 {
+                    Ok(files) => {
+                        if let Some(meta) = sole_unchanged_snapshot(&files, fid, state.remote_md5.as_deref()) {
                             let now_str = Utc::now().to_rfc3339();
                             let dev_name = local_device_name();
                             let (dummy_snap, seq) = {
@@ -938,17 +944,19 @@ impl SyncEngine {
 
                     let (final_meta, pushed) = if merge_out.need_push {
                         let fid = baseline_meta.id.clone();
-                        let latest_meta = self
+                        let latest_meta = match self
                             .with_drive_auth(app, Some(&account_sub), |tok| {
                                 let drive = self.drive.clone();
                                 let fid = fid.clone();
                                 async move { drive.get_file_metadata(&tok, &fid).await }
                             })
-                            .await
-                            .map_err(|e| self.handle_drive_error(app, &e))?;
+                            .await {
+                                Ok(meta) => meta,
+                                Err(DriveError::PreconditionFailed(_)) if attempt < 2 => continue,
+                                Err(err) => return Err(self.handle_drive_error(app, &err)),
+                            };
 
-                        let changed_before_upload = latest_meta.version != baseline_meta.version
-                            || latest_meta.md5_checksum != baseline_meta.md5_checksum;
+                        let changed_before_upload = !baseline_meta.same_version(&latest_meta);
                         if changed_before_upload {
                             if attempt < 2 {
                                 tokio::time::sleep(Duration::from_secs(retry_delays[attempt])).await;
@@ -964,9 +972,9 @@ impl SyncEngine {
                         match self
                             .with_drive_auth(app, Some(&account_sub), |tok| {
                                 let drive = self.drive.clone();
-                                let fid = fid.clone();
+                                let fid = baseline_meta.clone();
                                 let snap = merge_out.snapshot.clone();
-                                async move { drive.update_snapshot(&tok, &fid, &snap).await }
+                                async move { drive.replace_snapshot(&tok, &fid, &snap).await }
                             })
                             .await
                         {

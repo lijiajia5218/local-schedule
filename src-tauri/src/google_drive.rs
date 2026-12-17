@@ -31,6 +31,13 @@ pub struct DriveFileMeta {
     pub app_properties: Option<HashMap<String, String>>,
 }
 
+impl DriveFileMeta {
+    pub fn same_version(&self, other: &Self) -> bool {
+        self.id == other.id && self.version.is_some()
+            && self.version == other.version && self.md5_checksum == other.md5_checksum
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct FileListResponse {
     #[serde(default)]
@@ -161,6 +168,9 @@ impl DriveClient {
             .await
             .map_err(Self::map_send_error)?;
         let status = resp.status().as_u16();
+        if status == 404 {
+            return Err(DriveError::PreconditionFailed("云端基线已由其他设备替换，请重新合并".into()));
+        }
         let bytes = resp.bytes().await.map_err(Self::map_send_error)?;
         if !(200..300).contains(&status) {
             return Err(Self::map_http_error(status, &bytes, "读取云盘文件元数据"));
@@ -197,7 +207,6 @@ impl DriveClient {
 
     fn build_multipart_body(
         snapshot: &SyncSnapshotV1,
-        include_parents: bool,
     ) -> Result<(String, Vec<u8>), DriveError> {
         let mut app_props = HashMap::new();
         app_props.insert("app".to_string(), "com.localschedule.app".to_string());
@@ -206,20 +215,12 @@ impl DriveClient {
         app_props.insert("revision".to_string(), snapshot.revision.to_string());
         app_props.insert("deviceId".to_string(), snapshot.device_id.clone());
 
-        let meta_json = if include_parents {
-            serde_json::json!({
-                "name": SYNC_FILE_NAME,
-                "parents": ["appDataFolder"],
-                "mimeType": "application/json",
-                "appProperties": app_props,
-            })
-        } else {
-            serde_json::json!({
-                "name": SYNC_FILE_NAME,
-                "mimeType": "application/json",
-                "appProperties": app_props,
-            })
-        };
+        let meta_json = serde_json::json!({
+            "name": SYNC_FILE_NAME,
+            "parents": ["appDataFolder"],
+            "mimeType": "application/json",
+            "appProperties": app_props,
+        });
 
         let meta_bytes = serde_json::to_vec(&meta_json)
             .map_err(|e| DriveError::ApiError(format!("序列化 Drive 元数据失败: {}", e)))?;
@@ -259,7 +260,7 @@ impl DriveClient {
             .append_pair("fields", FILE_FIELDS)
             .finish();
         let url = format!("{}/upload/drive/v3/files?{}", self.api_base, qs);
-        let (boundary, body) = Self::build_multipart_body(snapshot, true)?;
+        let (boundary, body) = Self::build_multipart_body(snapshot)?;
 
         let resp = self
             .client
@@ -282,38 +283,21 @@ impl DriveClient {
             .map_err(|e| DriveError::ApiError(format!("解析创建响应失败: {}", e)))
     }
 
-    pub async fn update_snapshot(
+    // Every writer gets a distinct file. Concurrent successors of the same
+    // baseline survive independently and are merged by the next discovery.
+    pub async fn replace_snapshot(
         &self,
         access_token: &str,
-        file_id: &str,
+        baseline: &DriveFileMeta,
         snapshot: &SyncSnapshotV1,
     ) -> Result<DriveFileMeta, DriveError> {
-        let qs: String = form_urlencoded::Serializer::new(String::new())
-            .append_pair("uploadType", "multipart")
-            .append_pair("fields", FILE_FIELDS)
-            .finish();
-        let url = format!("{}/upload/drive/v3/files/{}?{}", self.api_base, file_id, qs);
-        let (boundary, body) = Self::build_multipart_body(snapshot, false)?;
-
-        let resp = self
-            .client
-            .patch(url)
-            .bearer_auth(access_token)
-            .header(
-                CONTENT_TYPE,
-                format!("multipart/related; boundary={}", boundary),
-            )
-            .body(body)
-            .send()
-            .await
-            .map_err(Self::map_send_error)?;
-        let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.map_err(Self::map_send_error)?;
-        if !(200..300).contains(&status) {
-            return Err(Self::map_http_error(status, &bytes, "更新云盘同步快照"));
+        let created = self.create_snapshot(access_token, snapshot).await?;
+        let current = self.get_file_metadata(access_token, &baseline.id).await?;
+        if created.id == baseline.id || !baseline.same_version(&current) {
+            return Err(DriveError::PreconditionFailed("云端基线已变更，已保留两个版本待合并".into()));
         }
-        serde_json::from_slice(&bytes)
-            .map_err(|e| DriveError::ApiError(format!("解析更新响应失败: {}", e)))
+        self.delete_file(access_token, &baseline.id).await?;
+        Ok(created)
     }
 
     pub async fn delete_file(&self, access_token: &str, file_id: &str) -> Result<(), DriveError> {
@@ -343,7 +327,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn test_drive_metadata_recheck_and_412_conflict_retry() {
+    async fn metadata_recheck_creates_successor_before_removing_baseline() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let meta_calls = Arc::new(AtomicUsize::new(0));
@@ -371,10 +355,12 @@ mod tests {
                             ver, md5
                         ),
                     )
-                } else if first_line.starts_with("PATCH /upload/drive/v3/files/file-1") {
+                } else if first_line.starts_with("DELETE /drive/v3/files/file-1 ") {
+                    ("204 No Content", String::new())
+                } else if first_line.starts_with("POST /upload/drive/v3/files?") {
                     (
                         "200 OK",
-                        r#"{"id":"file-1","version":"13","md5Checksum":"md5-13","modifiedTime":"2026-12-03T00:01:00Z"}"#.to_string(),
+                        r#"{"id":"successor","version":"13","md5Checksum":"md5-13","modifiedTime":"2026-12-03T00:01:00Z"}"#.to_string(),
                     )
                 } else {
                     ("404 Not Found", "{}".to_string())
@@ -421,13 +407,23 @@ mod tests {
                     continue;
                 }
             }
-            uploaded = Some(drive.update_snapshot("tok", "file-1", &snap).await.unwrap());
+            uploaded = Some(drive.replace_snapshot("tok", &latest, &snap).await.unwrap());
             break;
         }
         let meta = uploaded.expect("uploaded on 3rd attempt");
         assert_eq!(meta.version.as_deref(), Some("13"));
-        assert_eq!(meta_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(meta.id, "successor");
+        assert_eq!(meta_calls.load(Ordering::SeqCst), 4);
 
-        drop(srv);
+        // Another device updates the old file between discovery and publication.
+        // The new file must survive and the changed baseline must not be deleted.
+        let stale: DriveFileMeta = serde_json::from_value(serde_json::json!({
+            "id":"file-1","version":"11","md5Checksum":"md5-changed"
+        })).unwrap();
+        assert!(matches!(
+            drive.replace_snapshot("tok", &stale, &snap).await,
+            Err(DriveError::PreconditionFailed(_))
+        ));
+        srv.await.unwrap();
     }
 }
