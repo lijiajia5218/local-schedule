@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      desktop:
+        description: Also compile unsigned macOS and Windows desktop applications
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: node scripts/check-versions.mjs
+      - run: npm ci
+      - run: npm test
+      - name: Typecheck and build
+        run: npm run build
+
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: swatinem/rust-cache@v2
+      - name: Report existing formatting differences
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - run: cargo clippy --locked -p schedule-core -p local-schedule-mcp --all-targets --no-deps
+      - run: cargo test --locked -p schedule-core -p local-schedule-mcp
+      - run: npm run build:mcp
+      - run: node scripts/test-mcp-stdio.mjs
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.desktop && '["windows-latest","macos-latest"]' || '["windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+      - run: npm ci
+      - run: npm run build:mcp
+      - run: node scripts/test-mcp-stdio.mjs
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked -p local-schedule --all-targets --no-deps
+      - name: Compile unsigned desktop application
+        if: inputs.desktop
+        run: npm run tauri build -- --no-bundle
+
+  required:
+    name: CI required
+    if: always()
+    needs: [frontend, core, desktop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all test jobs
+        env:
+          FRONTEND: ${{ needs.frontend.result }}
+          CORE: ${{ needs.core.result }}
+          DESKTOP: ${{ needs.desktop.result }}
+        run: |
+          test "$FRONTEND" = success
+          test "$CORE" = success
+          test "$DESKTOP" = success

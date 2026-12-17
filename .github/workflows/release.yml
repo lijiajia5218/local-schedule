@@ -25,6 +25,8 @@ jobs:
         with:
           node-version: 22
 
+      - run: node scripts/check-versions.mjs
+
       - name: Create or reuse draft release
         id: ensure_draft
         env:
@@ -98,6 +100,7 @@ jobs:
       - name: Run Rust regression tests
         run: |
           npm run build:mcp
+          node scripts/test-mcp-stdio.mjs
           cargo test --workspace --locked
 
       - name: Build and upload Tauri artifacts to draft release

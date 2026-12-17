@@ -43,7 +43,7 @@ const targetTriple = explicitTarget || hostTriple;
 const isWindowsTarget = targetTriple.includes('windows');
 const ext = isWindowsTarget ? '.exe' : '';
 
-const cargoArgs = ['build', '-p', 'local-schedule-mcp', '--release'];
+const cargoArgs = ['build', '--locked', '-p', 'local-schedule-mcp', '--release'];
 if (explicitTarget && explicitTarget !== hostTriple) {
   cargoArgs.push('--target', explicitTarget);
 }

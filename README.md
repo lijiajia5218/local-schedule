@@ -2,7 +2,9 @@
 
 轻量级本地日程管理桌面客户端（支持 **macOS + Windows**），基于 **Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite (`rusqlite`)** 构建。坚持 Local-First 本地优先存储，同时支持可选的 Google 账号登录与个人 Google Drive 云盘自动同步。
 
-## 核心特性（v0.8.3）
+## 核心特性（v0.9.0）
+
+- **持续集成（v0.9.0）**：分支推送和 PR 自动检查版本、前端、Rust、MCP 与同步回归。手动运行 CI 时可选择双端无签名编译。
 
 - **并发与稳定性（v0.8.3）**
   - 桌面端通过 SQLite `data_version` 识别其他连接的提交。MCP 写入后，即使桌面端在下次轮询前也保存了数据，界面仍会刷新。
@@ -113,9 +115,21 @@ npm run build
 Rust 工作区测试需要先准备 MCP 可执行文件，部分模拟服务测试需要本机回环端口。
 
 ```bash
+node scripts/check-versions.mjs
 npm run build:mcp
+node scripts/test-mcp-stdio.mjs
 cargo test --workspace --locked
 ```
+
+#### 持续集成与发布
+
+[CI](.github/workflows/ci.yml) 使用只读权限，不需要 Google 凭据或签名密钥。分支推送和 PR 会并行执行以下检查，同一事件和分支的新提交会取消旧任务。
+
+- Linux 运行版本检查、前端测试、类型检查、生产构建、核心 Rust 测试及 MCP 独立进程测试。后者在 `temp/` 中创建临时库，退出时清理。
+- Windows 运行整个 Rust 工作区测试，覆盖桌面同步、OAuth 模拟服务和 SQLite 迁移。Clippy 检查项目代码，普通警告不阻塞。Rustfmt 暂时只报告历史格式差异。
+- 在 Actions → CI → Run workflow 勾选 `desktop`，会增加 macOS 测试，并在两端执行 `tauri build --no-bundle`。日常 CI 不上传安装包。
+- 可在主分支规则中将 `CI required` 设为必需检查。任一必跑任务失败、取消或跳过时，汇总检查不会通过。工作流本身不会修改仓库保护设置。
+- [发版工作流](.github/workflows/release.yml) 独立处理版本标签，创建草稿前校验版本，两端重复执行测试及 MCP 进程验证，完成签名、打包与更新清单发布。
 
 ### 3. macOS 桌面应用运行与本地升级（需 Rust 工具链）
 
