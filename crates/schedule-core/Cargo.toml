@@ -1,13 +1,13 @@
 [package]
 name = "schedule-core"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 description = "Core domain models, SQLite storage, and local MCP server for LocalSchedule"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 dirs = "5"

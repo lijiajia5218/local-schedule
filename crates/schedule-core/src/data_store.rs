@@ -1,3 +1,5 @@
+mod relocation;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,13 +63,11 @@ impl DataStore {
         }
         let default_dir = default_data_dir()?;
         let pointer_file = config_pointer_path()?;
-        if pointer_file.exists() {
-            let saved = fs::read_to_string(&pointer_file)
-                .map(|s| PathBuf::from(s.trim()))
-                .unwrap_or_else(|_| default_dir.clone());
-            if !saved.as_os_str().is_empty() {
-                return Ok(saved);
-            }
+        match fs::read_to_string(&pointer_file) {
+            Ok(saved) if !saved.trim().is_empty() => return Ok(PathBuf::from(saved.trim())),
+            Ok(_) => return Err("数据目录配置为空，请检查 data_dir.txt".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("读取数据目录配置失败: {e}")),
         }
         Ok(default_dir)
     }
@@ -705,103 +705,6 @@ impl DataStore {
         tx.commit()
             .map_err(|e| format!("提交更新设置事务失败: {}", e))?;
         self.refresh_known_local_seq();
-        self.get_settings()
-    }
-
-    pub fn update_data_dir(&mut self, new_dir_raw: &str) -> Result<AppSettings, String> {
-        let trimmed = new_dir_raw.trim();
-        if trimmed.is_empty() {
-            return Err("数据目录路径不能为空".to_string());
-        }
-        let target_dir = expand_tilde(trimmed);
-        if target_dir == self.data_dir {
-            return self.get_settings();
-        }
-
-        fs::create_dir_all(&target_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
-        let target_exports = target_dir.join("exports");
-        fs::create_dir_all(&target_exports).map_err(|e| format!("创建导出目录失败: {}", e))?;
-
-        // Flush WAL frames into the main SQLite file before relocating so no recent writes are lost.
-        let (busy, _, _): (i64, i64, i64) = self
-            .conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(|e| format!("搬迁前刷新 WAL 日志失败: {}", e))?;
-        if busy != 0 {
-            return Err(
-                "当前有外部进程（如 MCP 客户端）正在占用数据库，请稍后重试搬迁数据目录"
-                    .to_string(),
-            );
-        }
-
-        let old_db = self.db_path();
-        let old_wal = self.data_dir.join("data.sqlite-wal");
-        let old_shm = self.data_dir.join("data.sqlite-shm");
-        let new_db = target_dir.join("data.sqlite");
-
-        // Flush and close existing connection before relocating files.
-        let placeholder = Connection::open_in_memory()
-            .map_err(|e| format!("切换数据库连接失败: {}", e))?;
-        let old_conn = std::mem::replace(&mut self.conn, placeholder);
-        drop(old_conn);
-
-        if old_db.exists() && !new_db.exists() {
-            if fs::rename(&old_db, &new_db).is_err() {
-                fs::copy(&old_db, &new_db)
-                    .map_err(|e| format!("搬迁数据库文件失败: {}", e))?;
-                let _ = fs::remove_file(&old_db);
-            }
-            let _ = fs::remove_file(&old_wal);
-            let _ = fs::remove_file(&old_shm);
-        }
-
-        let old_exports = self.data_dir.join("exports");
-        if old_exports.exists() {
-            if let Ok(entries) = fs::read_dir(&old_exports) {
-                for entry in entries.flatten() {
-                    let src = entry.path();
-                    if src.is_file() {
-                        if let Some(name) = src.file_name() {
-                            let dst = target_exports.join(name);
-                            if !dst.exists() {
-                                let _ = fs::copy(&src, &dst);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let old_backups = self.data_dir.join("backups");
-        if old_backups.exists() {
-            let target_backups = target_dir.join("backups");
-            let _ = fs::create_dir_all(&target_backups);
-            if let Ok(entries) = fs::read_dir(&old_backups) {
-                for entry in entries.flatten() {
-                    let src = entry.path();
-                    if src.is_file() {
-                        if let Some(name) = src.file_name() {
-                            let dst = target_backups.join(name);
-                            if !dst.exists() {
-                                let _ = fs::copy(&src, &dst);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Ok(pointer_file) = config_pointer_path() {
-            if let Some(parent) = pointer_file.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(&pointer_file, target_dir.to_string_lossy().as_bytes());
-        }
-
-        let reopened = Self::open_at_dir(target_dir)?;
-        *self = reopened;
         self.get_settings()
     }
 
@@ -2624,7 +2527,19 @@ impl DataStore {
     }
 
     pub fn export_sync_snapshot(&self, device_name: &str) -> Result<(SyncSnapshotV1, i64), String> {
+        self.snapshot_with_hook(device_name, || {})
+    }
+
+    // Keep every SELECT on the same WAL snapshot, including the change cursor.
+    fn snapshot_with_hook(
+        &self,
+        device_name: &str,
+        after_rows: impl FnOnce(),
+    ) -> Result<(SyncSnapshotV1, i64), String> {
+        let _read = self.conn.unchecked_transaction()
+            .map_err(|e| format!("启动快照读事务失败: {e}"))?;
         let backup = self.export_all()?;
+        after_rows();
         let sync_state = self.get_sync_state()?;
         let settings = self.get_settings()?;
 
@@ -2994,6 +2909,23 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_cursor_matches_rows_during_external_commit() {
+        let (desktop, dir) = temp_store("snapshot");
+        let mut agent = DataStore::open_at_dir(dir.clone()).unwrap();
+        let before = desktop.get_local_change_seq().unwrap();
+        let (first, seq) = desktop.snapshot_with_hook("desktop", || {
+            agent.upsert_memo(None, "2026-12-18".into(), "external".into(), None, None).unwrap();
+        }).unwrap();
+        assert!(first.daily_memo.is_empty());
+        assert_eq!(seq, before);
+        let (next, next_seq) = desktop.export_sync_snapshot("desktop").unwrap();
+        assert_eq!(next_seq, before + 1);
+        assert_eq!(next.daily_memo[0].content, "external");
+        drop((agent, desktop));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_wal_dual_connection_and_external_seq_detection() {
         let (mut desktop, dir) = temp_store("wal_dual");
 
@@ -3129,7 +3061,7 @@ mod tests {
     }
 
     #[test]
-    fn test_update_data_dir_checkpoints_wal_cleanly() {
+    fn test_relocation_copies_wal_and_commits_pointer() {
         let (mut store, dir1) = temp_store("wal_move_src");
         let dir2 = std::env::temp_dir().join(format!(
             "local_schedule_test_wal_move_dst_{}",
@@ -3148,7 +3080,11 @@ mod tests {
             )
             .unwrap();
 
-        let cfg = store.update_data_dir(&dir2.to_string_lossy()).unwrap();
+        let pointer = dir1.join("test-pointer.txt");
+        fs::write(&pointer, dir1.to_str().unwrap()).unwrap();
+        let cfg = store.relocate(&dir2, &pointer).unwrap();
+        assert_eq!(fs::read_to_string(pointer).unwrap(), dir2.to_string_lossy());
+        assert!(dir1.join("data.sqlite").is_file());
         assert_eq!(PathBuf::from(&cfg.data_dir), dir2);
         let day = store.get_day("2026-12-16").unwrap();
         assert_eq!(day.tasks.len(), 1);

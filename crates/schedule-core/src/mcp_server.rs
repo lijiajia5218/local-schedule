@@ -191,8 +191,8 @@ impl McpServer {
                 _ => unreachable!(),
             }
         } else {
-            let mut store =
-                match DataStore::initialize_with_override(self.data_dir_override.as_deref()) {
+            let (mut store, _write_guard) =
+                match DataStore::open_mcp_writer(self.data_dir_override.as_deref()) {
                     Ok(s) => s,
                     Err(err) => {
                         eprintln!("[local-schedule-mcp] 打开本地数据库失败: {}", err);

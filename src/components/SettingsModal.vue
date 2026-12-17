@@ -213,7 +213,7 @@ async function saveDataDir(): Promise<void> {
     await store.updateDataDir(next);
     await loadMcpInfo();
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '更新目录失败';
+    errorMsg.value = err instanceof Error ? err.message : typeof err === 'string' ? err : '更新目录失败';
   } finally {
     saving.value = false;
   }
@@ -467,7 +467,7 @@ function jumpToExport(): void {
             <span>本地数据目录</span>
           </label>
           <p class="setting-desc">
-            修改并保存后将自动搬迁 <code>data.sqlite</code> 与 <code>exports</code>。
+            请选择空目录的绝对路径。验证通过后将切换到新目录，原数据库、导出文件和备份会保留在原目录。
           </p>
           <div class="dir-row">
             <input

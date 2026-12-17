@@ -1,3 +1,6 @@
+mod duplicates;
+use duplicates::{resolve_duplicates, Resolution};
+
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -391,6 +394,7 @@ impl SyncEngine {
         &self,
         app: &AppHandle,
         account_sub: Option<&str>,
+        mode: Resolution,
     ) -> Result<Option<(DriveFileMeta, SyncSnapshotV1)>, String> {
         let files = self
             .with_drive_auth(app, account_sub, |tok| {
@@ -418,73 +422,39 @@ impl SyncEngine {
             return Ok(Some((meta, snap)));
         }
 
-        // Duplicate snapshot self-healing: pick highest revision (or newest modifiedTime), merge all, delete duplicates
-        let mut best_idx = 0usize;
-        let mut best_rev = i64::MIN;
-        for (idx, meta) in files.iter().enumerate() {
-            let rev = meta
-                .app_properties
-                .as_ref()
-                .and_then(|p| p.get("revision"))
-                .and_then(|r| r.parse::<i64>().ok())
-                .unwrap_or(0);
-            if rev > best_rev {
-                best_rev = rev;
-                best_idx = idx;
-            }
-        }
-
-        let primary_meta = files[best_idx].clone();
-        let primary_id = primary_meta.id.clone();
-        let mut combined = self
-            .with_drive_auth(app, account_sub, |tok| {
-                let drive = self.drive.clone();
-                let pid = primary_id.clone();
-                async move { drive.download_snapshot(&tok, &pid).await }
-            })
-            .await
-            .map_err(|e| self.handle_drive_error(app, &e))?;
-
-        let mut dup_ids = Vec::new();
-        for (idx, meta) in files.iter().enumerate() {
-            if idx == best_idx {
-                continue;
-            }
-            let fid = meta.id.clone();
-            if let Ok(other_snap) = self
-                .with_drive_auth(app, account_sub, |tok| {
+        resolve_duplicates(
+            files,
+            mode,
+            |id: String| async move {
+                self.with_drive_auth(app, account_sub, |tok| {
+                    let id = id.clone();
                     let drive = self.drive.clone();
-                    let fid = fid.clone();
-                    async move { drive.download_snapshot(&tok, &fid).await }
-                })
-                .await
-            {
-                combined = merge_snapshots(&combined, &other_snap, Utc::now()).snapshot;
-            }
-            dup_ids.push(meta.id.clone());
-        }
-
-        let updated_meta = self
-            .with_drive_auth(app, account_sub, |tok| {
-                let drive = self.drive.clone();
-                let pid = primary_id.clone();
-                let snap = combined.clone();
-                async move { drive.update_snapshot(&tok, &pid, &snap).await }
-            })
-            .await
-            .map_err(|e| self.handle_drive_error(app, &e))?;
-
-        for dup_id in dup_ids {
-            let _ = self
-                .with_drive_auth(app, account_sub, |tok| {
+                    async move { drive.download_snapshot(&tok, &id).await }
+                }).await
+            },
+            |id: String| async move {
+                self.with_drive_auth(app, account_sub, |tok| {
+                    let id = id.clone();
                     let drive = self.drive.clone();
-                    let dup_id = dup_id.clone();
-                    async move { drive.delete_file(&tok, &dup_id).await }
-                })
-                .await;
-        }
-
-        Ok(Some((updated_meta, combined)))
+                    async move { drive.get_file_metadata(&tok, &id).await }
+                }).await
+            },
+            |id: String, snap: SyncSnapshotV1| async move {
+                self.with_drive_auth(app, account_sub, |tok| {
+                    let id = id.clone();
+                    let snap = snap.clone();
+                    let drive = self.drive.clone();
+                    async move { drive.update_snapshot(&tok, &id, &snap).await }
+                }).await
+            },
+            |id: String| async move {
+                self.with_drive_auth(app, account_sub, |tok| {
+                    let id = id.clone();
+                    let drive = self.drive.clone();
+                    async move { drive.delete_file(&tok, &id).await }
+                }).await
+            },
+        ).await.map(Some).map_err(|e| self.handle_drive_error(app, &e))
     }
 
     pub async fn check_remote_sync_probe(
@@ -512,7 +482,7 @@ impl SyncEngine {
             .unwrap_or(false);
 
         let remote = self
-            .resolve_primary_remote_file(app, Some(account_sub))
+            .resolve_primary_remote_file(app, Some(account_sub), Resolution::Probe)
             .await?;
 
         let (remote_counts, remote_modified_at, has_remote_data) = match remote {
@@ -600,7 +570,7 @@ impl SyncEngine {
                 .ok_or_else(|| "尚未登录 Google 账号".to_string())?;
 
             let remote_opt = self
-                .resolve_primary_remote_file(app, Some(&account_sub))
+                .resolve_primary_remote_file(app, Some(&account_sub), Resolution::Repair)
                 .await?;
             let now_str = Utc::now().to_rfc3339();
 
@@ -911,7 +881,7 @@ impl SyncEngine {
 
         for attempt in 0..3 {
             let remote_opt = self
-                .resolve_primary_remote_file(app, Some(&account_sub))
+                .resolve_primary_remote_file(app, Some(&account_sub), Resolution::Repair)
                 .await?;
             let (local_snap, local_seq) = {
                 let store = self

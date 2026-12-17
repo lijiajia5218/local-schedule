@@ -2,12 +2,17 @@
 
 轻量级本地日程管理桌面客户端（支持 **macOS + Windows**），基于 **Tauri 2 + Vue 3 + TypeScript + Pinia + SQLite (`rusqlite`)** 构建。坚持 Local-First 本地优先存储，同时支持可选的 Google 账号登录与个人 Google Drive 云盘自动同步。
 
-## 核心特性（v0.8.0）
+## 核心特性（v0.8.2）
+
+- **数据安全修复（v0.8.2）**
+  - 在同一 SQLite 读事务中导出所有日程、设置、删除记录和变更序号，避免把导出期间的 MCP 新写入误标为已同步。
+  - 首次同步探测只读取云端文件。清理重复快照时，所有副本必须成功读取、合并并上传，删除前还会复核副本版本。
+  - 修改数据目录时，请选择空目录的绝对路径。客户端会复制数据库、导出文件和备份，验证新库后再切换配置。原目录会保留迁移时的副本，此后的修改只写入新目录。手动指定了 MCP 的 `--data-dir` 时，请同步修改该路径。
 
 - **本地 MCP 开放接口（v0.8.0）**：
   - **Workspace 拆分与 Sidecar 自动打包**：将 SQLite 数据仓储与同步核心抽离为共享 `crates/schedule-core`，新增独立 `crates/local-schedule-mcp` 二进制并由 `scripts/build-mcp-sidecar.mjs` 随桌面端自动打包为 Sidecar（macOS / Windows）。
   - **标准 MCP (`stdio`) 协议与 12 个日程工具**：兼容协议版本 `2025-03-26` / `2024-11-05`，暴露日程区间与 `08:00–22:00` 空闲时段（`freeSlots`）查询、关键词检索、未完成汇总、跨周目标列表，以及周重点/日待办/日备忘/跨周目标的读写与局部更新、跨天改期、完成切换和带墓碑保护的删除；排程默认开启时段防冲突校验。
-  - **SQLite WAL 并发与外部变更实时感知**：数据库启用 `WAL` 模式与 `busy_timeout=5000`，桌面端每 1.5 秒监听 `local_change_seq` 水位线，Agent 写入后界面自动刷新并触发 Google 云盘同步；数据目录搬迁前自动执行 `PRAGMA wal_checkpoint(TRUNCATE)` 确保数据完整。
+  - **SQLite WAL 并发与外部变更实时感知**：数据库启用 `WAL` 模式与 `busy_timeout=5000`，桌面端每 1.5 秒监听 `local_change_seq` 水位线，Agent 写入后界面自动刷新并触发 Google 云盘同步；目录迁移使用 SQLite 在线备份并与 MCP 写入互斥。
   - **一键接入本地 Agent**：在「设置 → 本地 MCP 开放接口」中可实时检测 Sidecar 状态并一键复制标准 `mcpServers` 配置 JSON，直接接入 Claude Desktop、Cursor、Codex、Claude Code 等本地 Agent。
 - **暖纸手账空间重构、跨周目标与弹性焦点流（v0.7.0）**：
   - **双区暖纸手账空间（`EditorialSpine`）**：取消传统顶部通栏，改为左侧可收折手账书脊（撕页式今日日期牌、跨周目标卡片组、云同步状态与导出/设置入口，双层常驻 DOM 交叉过渡）+ 右侧纯粹暖纸画布，保留周/日视图切换与 `5天 / 7天` 视图切换。
@@ -98,6 +103,13 @@ npm run dev
 npm run typecheck
 npm test
 npm run build
+```
+
+Rust 工作区测试需要先准备 MCP 可执行文件，部分模拟服务测试需要本机回环端口。
+
+```bash
+npm run build:mcp
+cargo test --workspace --locked
 ```
 
 ### 3. macOS 桌面应用运行与本地升级（需 Rust 工具链）
