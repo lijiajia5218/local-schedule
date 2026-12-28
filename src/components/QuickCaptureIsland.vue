@@ -1,33 +1,100 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
-import { CornerDownLeft, Sparkles } from 'lucide-vue-next';
-import { parseLocalDate } from '@/core/dateUtils';
-import { classifyQuickCapture, detectQuickCaptureIntent } from '@/core/goalParser';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { CornerDownLeft, Plus } from 'lucide-vue-next';
+import { addDays, getWeekdayLabel, parseLocalDate } from '@/core/dateUtils';
+import { buildDocLinePreview } from '@/core/docLinePreview';
+import { classifyQuickCapture } from '@/core/goalParser';
+import { normalizeMemoBulletInput } from '@/core/timeParser';
 import { useGoalStore } from '@/stores/goalStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
+import { useSyncStore } from '@/stores/syncStore';
 
 const scheduleStore = useScheduleStore();
 const goalStore = useGoalStore();
+const syncStore = useSyncStore();
 
 const inputRef = ref<HTMLInputElement | null>(null);
 const text = ref('');
 const isFocused = ref(false);
+const explicitTargetDate = ref<string | null>(null);
 
-const intent = computed(() => detectQuickCaptureIntent(text.value));
+const today = computed(() => scheduleStore.today);
+const tomorrow = computed(() => addDays(today.value, 1));
+const dayAfter = computed(() => addDays(today.value, 2));
 
-const intentBadge = computed(() => {
-  if (intent.value === 'goal') return { label: '跨周目标', cls: 'is-goal' };
-  if (intent.value === 'memo') return { label: '备忘', cls: 'is-memo' };
-  return { label: '待办', cls: 'is-task' };
+const targetDate = computed(() => explicitTargetDate.value ?? scheduleStore.selectedDate);
+
+watch(
+  () => scheduleStore.selectedDate,
+  () => {
+    // Follow newly focused day unless user explicitly clicked a chip while typing
+    if (!isFocused.value) {
+      explicitTargetDate.value = null;
+    }
+  }
+);
+
+watch(
+  () => scheduleStore.capturePrefillSignal,
+  async (signal) => {
+    if (!signal) return;
+    if (signal.date) {
+      explicitTargetDate.value = signal.date;
+    }
+    if (signal.text) {
+      text.value = signal.text;
+    }
+    await nextTick();
+    const el = inputRef.value;
+    if (el) {
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    }
+  }
+);
+
+const dayChips = computed(() => {
+  const base: Array<{ label: string; date: string }> = [
+    { label: '今天', date: today.value },
+    { label: '明天', date: tomorrow.value },
+    { label: '后天', date: dayAfter.value },
+  ];
+  const sel = targetDate.value;
+  if (!base.some((c) => c.date === sel)) {
+    const dt = parseLocalDate(sel);
+    base.unshift({
+      label: `${dt.getMonth() + 1}/${dt.getDate()} ${getWeekdayLabel(sel)}`,
+      date: sel,
+    });
+  }
+  return base;
 });
 
-const targetDate = computed(() => scheduleStore.selectedDate);
+const preview = computed(() =>
+  buildDocLinePreview(text.value, {
+    mode: 'capture',
+    date: targetDate.value,
+    existingDayTasks: scheduleStore.tasksForDate(targetDate.value),
+  })
+);
 
-const targetDateLabel = computed(() => {
-  const dt = parseLocalDate(targetDate.value);
-  const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-  return `${dt.getMonth() + 1}/${dt.getDate()} ${weekdays[dt.getDay()]}`;
-});
+function targetDateLabel(date: string): string {
+  const dt = parseLocalDate(date);
+  return `${dt.getMonth() + 1}/${dt.getDate()} ${getWeekdayLabel(date)}`;
+}
+
+function handleInput(): void {
+  const norm = normalizeMemoBulletInput(text.value);
+  if (norm.changed) {
+    text.value = norm.value;
+  }
+}
+
+function selectChip(date: string): void {
+  explicitTargetDate.value = date;
+  inputRef.value?.focus();
+}
 
 async function handleSubmit(): Promise<void> {
   const raw = text.value.trim();
@@ -54,6 +121,7 @@ async function handleSubmit(): Promise<void> {
       status: 'active',
     });
     text.value = '';
+    explicitTargetDate.value = null;
     scheduleStore.pushToast(`已添加跨周目标「${created.title}」`, 'success');
     return;
   }
@@ -66,7 +134,8 @@ async function handleSubmit(): Promise<void> {
       reminderTime: classified.reminderTime,
     });
     text.value = '';
-    scheduleStore.pushToast(`已添加备忘至 ${targetDateLabel.value}`, 'success');
+    explicitTargetDate.value = null;
+    scheduleStore.pushToast(`已添加备忘至 ${targetDateLabel(date)}`, 'success');
     return;
   }
 
@@ -78,13 +147,29 @@ async function handleSubmit(): Promise<void> {
     isDone: classified.isDone,
   });
   text.value = '';
+  explicitTargetDate.value = null;
   scheduleStore.pushToast(
-    `已添加待办 (${classified.startTime}-${classified.endTime}) 至 ${targetDateLabel.value}`,
+    `已添加待办 (${classified.startTime}-${classified.endTime}) 至 ${targetDateLabel(date)}`,
     'success'
   );
 }
 
+function handleInputKeydown(e: KeyboardEvent): void {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    inputRef.value?.blur();
+  }
+}
+
+function hasModalOverlayOpen(): boolean {
+  if (goalStore.showArchiveDrawer || syncStore.showFirstSyncModal) return true;
+  if (typeof document !== 'undefined' && document.querySelector('.modal-backdrop')) return true;
+  return false;
+}
+
 function handleGlobalShortcut(e: KeyboardEvent): void {
+  if (hasModalOverlayOpen()) return;
   const target = e.target as HTMLElement | null;
   const isTyping =
     target &&
@@ -115,43 +200,65 @@ onUnmounted(() => {
   <div class="capture-dock">
     <form
       class="capture-island"
-      :class="{ 'is-focused': isFocused }"
+      :class="{ 'is-focused': isFocused, 'is-invalid': isFocused && preview.isInvalid }"
       @submit.prevent="handleSubmit"
     >
-      <span class="intent-badge" :class="intentBadge.cls">
-        <Sparkles v-if="intent === 'goal'" :size="11" />
-        <span>{{ intentBadge.label }}</span>
-      </span>
+      <div v-if="isFocused && preview.tokens.length > 0" class="capture-preview" aria-live="polite">
+        <span
+          v-for="(tok, idx) in preview.tokens"
+          :key="`${tok.tone}-${idx}`"
+          class="cap-tok"
+          :class="`tone-${tok.tone}`"
+        >
+          {{ tok.label }}
+        </span>
+      </div>
 
-      <input
-        ref="inputRef"
-        v-model="text"
-        type="text"
-        class="capture-input"
-        placeholder="速记：16-17｜评审 · - 备忘 @18:00 · 目标：标题 0/3 @月底前（按 / 聚焦）"
-        @focus="
-          isFocused = true;
-          scheduleStore.beginInlineEdit();
-        "
-        @blur="
-          isFocused = false;
-          scheduleStore.endInlineEdit();
-        "
-        @keydown.esc="inputRef?.blur()"
-      />
+      <div class="capture-row">
+        <Plus :size="16" :stroke-width="1.8" class="capture-plus" />
 
-      <span v-if="intent !== 'goal'" class="target-chip tabular-nums">
-        {{ targetDateLabel }}
-      </span>
+        <input
+          ref="inputRef"
+          v-model="text"
+          type="text"
+          class="capture-input"
+          placeholder="9-10｜周会　· 买咖啡豆 @18:00　目标：读完 3 本书 0/3"
+          @input="handleInput"
+          @keydown="handleInputKeydown"
+          @focus="
+            isFocused = true;
+            scheduleStore.beginInlineEdit();
+          "
+          @blur="
+            isFocused = false;
+            if (!text.trim()) explicitTargetDate = null;
+            scheduleStore.endInlineEdit();
+          "
+        />
 
-      <button
-        type="submit"
-        class="submit-btn"
-        :disabled="!text.trim()"
-        title="回车录入"
-      >
-        <CornerDownLeft :size="13.5" />
-      </button>
+        <div class="day-chips" @mousedown.prevent>
+          <button
+            v-for="chip in dayChips"
+            :key="chip.date"
+            type="button"
+            class="day-chip"
+            :class="{ active: chip.date === targetDate }"
+            @click="selectChip(chip.date)"
+          >
+            {{ chip.label }}
+          </button>
+        </div>
+
+        <button
+          type="submit"
+          class="capture-enter-btn"
+          :disabled="!text.trim()"
+          title="回车录入"
+          aria-label="回车录入"
+        >
+          <CornerDownLeft :size="12.5" :stroke-width="2" />
+        </button>
+      </div>
     </form>
   </div>
 </template>
@@ -161,118 +268,150 @@ onUnmounted(() => {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 16px;
-  z-index: 30;
+  bottom: 18px;
   display: flex;
   justify-content: center;
   padding: 0 24px;
   pointer-events: none;
+  z-index: 25;
 }
 
 .capture-island {
   pointer-events: auto;
   width: min(680px, 100%);
-  height: 44px;
-  padding: 0 8px 0 10px;
-  border-radius: 999px;
-  background: rgba(252, 251, 248, 0.88);
-  backdrop-filter: saturate(180%) blur(16px);
-  -webkit-backdrop-filter: saturate(180%) blur(16px);
-  border: 1px solid rgba(31, 36, 43, 0.11);
-  box-shadow:
-    0 8px 28px rgba(31, 36, 43, 0.08),
-    0 1px 3px rgba(31, 36, 43, 0.05);
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  transition:
-    border-color 0.2s ease,
-    box-shadow 0.24s var(--ease-fluid),
-    transform 0.24s var(--ease-fluid),
-    background-color 0.2s ease;
+  background: var(--bg-surface-raised);
+  border: 1px solid var(--border-hairline);
+  border-radius: 16px;
+  box-shadow: var(--shadow-float);
+  transition: transform 0.28s var(--ease-fluid), border-color 0.16s ease;
 }
 
 .capture-island.is-focused {
-  background: rgba(255, 255, 255, 0.96);
+  transform: translateY(-3px);
   border-color: var(--accent-border);
-  box-shadow:
-    0 12px 34px rgba(74, 100, 130, 0.14),
-    0 0 0 3px rgba(74, 100, 130, 0.1);
-  transform: translateY(-1px);
 }
 
-.intent-badge {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  transition: all 0.2s ease;
+.capture-island.is-invalid {
+  border-color: var(--seal);
 }
 
-.intent-badge.is-task {
-  background: var(--accent-soft);
-  color: var(--accent);
+.capture-preview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 14px 0;
 }
 
-.intent-badge.is-memo {
+.cap-tok {
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 2px 8px;
+  border-radius: 6px;
   background: var(--bg-muted);
   color: var(--text-secondary);
 }
 
-.intent-badge.is-goal {
+.cap-tok.tone-task {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cap-tok.tone-memo {
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+}
+
+.cap-tok.tone-goal {
   background: var(--warning-soft);
   color: var(--warning);
+}
+
+.cap-tok.tone-time {
+  font-family: var(--font-mono);
+}
+
+.cap-tok.tone-warn {
+  background: var(--seal-soft);
+  color: var(--seal);
+}
+
+.capture-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px 9px 14px;
+}
+
+.capture-plus {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
 }
 
 .capture-input {
   flex: 1;
   min-width: 0;
   border: none;
-  background: transparent;
-  font-size: 13px;
-  color: var(--text-primary);
   outline: none;
+  background: transparent;
+  font-size: 13.5px;
+  color: var(--text-ink);
 }
 
 .capture-input::placeholder {
-  color: var(--text-muted);
+  color: var(--text-placeholder);
 }
 
-.target-chip {
+.day-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
   flex-shrink: 0;
-  font-size: 11px;
-  color: var(--text-tertiary);
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(31, 36, 43, 0.045);
 }
 
-.submit-btn {
-  width: 30px;
-  height: 30px;
-  flex-shrink: 0;
+.day-chip {
   border: none;
-  border-radius: 50%;
-  background: var(--accent);
-  color: #ffffff;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.day-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-ink);
+}
+
+.day-chip.active {
+  background: var(--text-ink);
+  color: var(--bg-surface);
+  font-weight: 500;
+}
+
+.capture-enter-btn {
+  flex-shrink: 0;
+  width: 26px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-tertiary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  cursor: pointer;
-  transition: opacity 0.16s ease, transform 0.16s var(--ease-bounce);
+  transition: all 0.14s ease;
 }
 
-.submit-btn:disabled {
-  opacity: 0.3;
+.capture-enter-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.capture-enter-btn:disabled {
+  opacity: 0.4;
   cursor: default;
-}
-
-.submit-btn:hover:not(:disabled) {
-  transform: scale(1.06);
 }
 </style>

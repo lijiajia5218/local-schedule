@@ -231,7 +231,10 @@ export const useGoalStore = defineStore('goals', () => {
     }
   }
 
-  async function deleteGoalPermanently(goal: PersistentGoal): Promise<void> {
+  async function deleteGoalPermanently(
+    goal: PersistentGoal,
+    withUndo = true
+  ): Promise<void> {
     const backup = { ...goal };
     goals.value = goals.value.filter((g) => g.id !== goal.id);
     if (expandedGoalId.value === goal.id) {
@@ -241,22 +244,28 @@ export const useGoalStore = defineStore('goals', () => {
     const scheduleStore = useScheduleStore();
     try {
       await scheduleApi.deletePersistentGoal(goal.id);
-      scheduleStore.pushUndoAction(`已永久删除「${goal.title}」`, async () => {
-        const recreated = await scheduleApi.upsertPersistentGoal({
-          title: backup.title,
-          note: backup.note,
-          targetText: backup.targetText,
-          currentStep: backup.currentStep,
-          totalSteps: backup.totalSteps,
-          status: backup.status,
-          sortOrder: backup.sortOrder,
-          startedAt: backup.startedAt,
+      if (withUndo) {
+        scheduleStore.pushUndoAction(`已永久删除「${goal.title}」`, async () => {
+          const recreated = await scheduleApi.upsertPersistentGoal({
+            title: backup.title,
+            note: backup.note,
+            targetText: backup.targetText,
+            currentStep: backup.currentStep,
+            totalSteps: backup.totalSteps,
+            status: backup.status,
+            sortOrder: backup.sortOrder,
+            startedAt: backup.startedAt,
+          });
+          upsertLocal(recreated);
         });
-        upsertLocal(recreated);
-      });
+      }
     } catch (err) {
       upsertLocal(backup);
-      scheduleStore.pushToast(err instanceof Error ? err.message : '删除跨周目标失败', 'error');
+      if (withUndo) {
+        scheduleStore.pushToast(err instanceof Error ? err.message : '删除跨周目标失败', 'error');
+      } else {
+        throw err;
+      }
     }
   }
 

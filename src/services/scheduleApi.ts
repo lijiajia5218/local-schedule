@@ -7,6 +7,7 @@ import type {
   BackupPayload,
   DailyMemo,
   DailyTask,
+  DateActivitySummary,
   DayBundle,
   GoalStatus,
   McpConfigInfo,
@@ -529,6 +530,38 @@ export const scheduleApi = {
     };
   },
 
+  async listDateActivity(startDate: string, endDate: string): Promise<DateActivitySummary[]> {
+    if (isTauriRuntime()) {
+      return invoke<DateActivitySummary[]>('list_date_activity', { startDate, endDate });
+    }
+    const db = readLocalDb();
+    const map = new Map<string, DateActivitySummary>();
+    for (const task of db.dailyTask) {
+      if (task.taskDate < startDate || task.taskDate > endDate) continue;
+      const cur = map.get(task.taskDate) ?? {
+        date: task.taskDate,
+        taskCount: 0,
+        doneTaskCount: 0,
+        memoCount: 0,
+      };
+      cur.taskCount += 1;
+      if (task.isDone) cur.doneTaskCount += 1;
+      map.set(task.taskDate, cur);
+    }
+    for (const memo of db.dailyMemo) {
+      if (memo.memoDate < startDate || memo.memoDate > endDate) continue;
+      const cur = map.get(memo.memoDate) ?? {
+        date: memo.memoDate,
+        taskCount: 0,
+        doneTaskCount: 0,
+        memoCount: 0,
+      };
+      cur.memoCount += 1;
+      map.set(memo.memoDate, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
+  },
+
   async upsertFocus(input: UpsertFocusInput): Promise<WeeklyFocus> {
     if (isTauriRuntime()) {
       return invoke<WeeklyFocus>('upsert_focus', {
@@ -912,12 +945,24 @@ export const scheduleApi = {
     const existingIdx = input.id ? db.dailyMemo.findIndex((m) => m.id === input.id) : -1;
 
     if (existingIdx !== -1) {
+      const prev = db.dailyMemo[existingIdx];
+      let nextSortOrder = input.sortOrder;
+      if (nextSortOrder === undefined) {
+        if (prev.memoDate !== input.memoDate) {
+          const maxOnTarget = db.dailyMemo
+            .filter((m) => m.memoDate === input.memoDate && m.id !== prev.id)
+            .reduce((max, m) => Math.max(max, m.sortOrder), -1);
+          nextSortOrder = maxOnTarget + 1;
+        } else {
+          nextSortOrder = prev.sortOrder;
+        }
+      }
       const updated: DailyMemo = {
-        ...db.dailyMemo[existingIdx],
+        ...prev,
         memoDate: input.memoDate,
         content,
         reminderTime,
-        sortOrder: input.sortOrder ?? db.dailyMemo[existingIdx].sortOrder,
+        sortOrder: nextSortOrder,
         updatedAt: now,
       };
       db.dailyMemo[existingIdx] = updated;

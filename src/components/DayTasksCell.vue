@@ -1,14 +1,22 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue';
+import { computed, ref } from 'vue';
 import { Check, Trash2 } from 'lucide-vue-next';
+import DocLineEditor from '@/components/DocLineEditor.vue';
 import { weekStartOf, type WeekDayMeta } from '@/core/dateUtils';
+import { parsePersistentGoalInput } from '@/core/goalParser';
+import {
+  currentClockMinutes,
+  findConflictingTaskIds,
+  getTaskStatusFlags,
+} from '@/core/scheduleInsights';
 import {
   classifyQuickLine,
-  formatCompactRange,
   formatDailyTaskLine,
   isBlankOrBarePrefix,
   parseShorthandTask,
 } from '@/core/timeParser';
+import { useDocEditorStore } from '@/stores/docEditorStore';
+import { useGoalStore } from '@/stores/goalStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import type { DailyTask } from '@/types/schedule';
 
@@ -16,185 +24,240 @@ const props = defineProps<{
   day: WeekDayMeta;
   colIndex: number;
   isLastCol?: boolean;
+  nowMinutes?: number;
 }>();
 
 const store = useScheduleStore();
+const goalStore = useGoalStore();
+const docEditor = useDocEditorStore();
+
+const GOAL_PREFIX_RE = /^(?:目标[:：]|goal[:：])\s*/i;
 
 const tasks = computed(() => store.tasksForDate(props.day.date));
+const conflictIds = computed(() => findConflictingTaskIds(tasks.value));
+const clockMin = computed(() => props.nowMinutes ?? currentClockMinutes());
+const today = computed(() => store.today);
+
 const isFocused = computed(
   () => store.focusedDateForWeek(weekStartOf(props.day.date)) === props.day.date
 );
 
-const isQuickTyping = ref(false);
-const quickDraft = ref('');
-const quickError = ref('');
-const quickInputRef = ref<HTMLInputElement | null>(null);
-
-const editingTaskId = ref<string | null>(null);
-const editDraft = ref('');
-const editError = ref('');
-const editInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
+const isAddingNew = computed(() => docEditor.isEditing('task', 'new', props.day.date));
+const newEditorNonce = ref(0);
+let hadEditorOnPointerDown = false;
 
 const draggingId = ref<string | null>(null);
 const dropIndicator = ref<{ id: string; position: 'before' | 'after' } | null>(null);
 
-function focusElAtEnd(el: HTMLInputElement | null): void {
-  if (!el) return;
-  el.focus();
-  const len = el.value.length;
-  el.setSelectionRange(len, len);
+function statusFor(task: DailyTask) {
+  return getTaskStatusFlags(task, today.value, clockMin.value, conflictIds.value);
 }
 
-function resolveEditInput(): HTMLInputElement | null {
-  const r = editInputRef.value;
-  return Array.isArray(r) ? (r[0] ?? null) : r;
+function handleZonePointerDown(e: PointerEvent): void {
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('.doc-line-editor')) {
+    hadEditorOnPointerDown = false;
+    return;
+  }
+  hadEditorOnPointerDown = docEditor.active !== null;
 }
 
-async function handleBlankClick(): Promise<void> {
-  if (editingTaskId.value) return;
+function handleBlankClick(): void {
+  if (hadEditorOnPointerDown) {
+    hadEditorOnPointerDown = false;
+    return;
+  }
   if (!isFocused.value) return;
-  isQuickTyping.value = true;
-  quickDraft.value = '【】';
-  quickError.value = '';
-  await nextTick();
-  focusElAtEnd(quickInputRef.value);
+  if (docEditor.active && docEditor.active.date === props.day.date) return;
+  newEditorNonce.value += 1;
+  docEditor.start('task', 'new', props.day.date);
 }
 
-function closeQuickInput(): void {
-  isQuickTyping.value = false;
-  quickDraft.value = '';
-  quickError.value = '';
+function handleRowClick(): void {
+  store.setFocusedDateForWeek(weekStartOf(props.day.date), props.day.date);
 }
 
-function handleQuickInput(): void {
-  quickError.value = '';
+function handleStartEdit(task: DailyTask): void {
+  if (docEditor.isEditing('task', task.id, props.day.date)) return;
+  docEditor.start('task', task.id, props.day.date);
 }
 
-async function commitQuickInput(keepOpen: boolean): Promise<void> {
-  if (isBlankOrBarePrefix(quickDraft.value)) {
-    closeQuickInput();
-    return;
-  }
-
-  const res = classifyQuickLine(quickDraft.value);
-  if (res.kind === 'empty') {
-    closeQuickInput();
-    return;
-  }
-
-  if (res.kind === 'invalid') {
-    quickError.value = res.error;
-    return;
-  }
-
-  if (res.kind === 'memo') {
-    await store.saveMemo({
-      memoDate: props.day.date,
-      content: res.content,
-      reminderTime: res.reminderTime,
-    });
-  } else {
-    if (!res.parsed.ok) {
-      quickError.value = res.parsed.error;
-      return;
+/**
+ * Commits either a new task line or an edited existing task.
+ * Supports seamless cross-type conversion to Memo or PersistentGoal with safe Undo.
+ */
+async function commitTaskLine(
+  raw: string,
+  existingTask: DailyTask | null,
+  isBlur: boolean
+): Promise<{ ok: boolean; kind?: 'task' | 'memo' | 'goal'; id?: string; removed?: boolean }> {
+  if (isBlankOrBarePrefix(raw)) {
+    if (existingTask && !isBlur) {
+      store.requestDeleteTask(existingTask);
     }
-    await store.saveTask({
-      taskDate: props.day.date,
-      startTime: res.parsed.startTime,
-      endTime: res.parsed.endTime,
-      title: res.parsed.title,
-      isDone: res.parsed.isDone,
-    });
+    return { ok: true, removed: true };
   }
 
-  quickError.value = '';
-  if (keepOpen) {
-    quickDraft.value = '【】';
-    await nextTick();
-    focusElAtEnd(quickInputRef.value);
-  } else {
-    closeQuickInput();
-  }
-}
+  const trimmed = raw.trim();
 
-async function handleQuickEnter(): Promise<void> {
-  await commitQuickInput(true);
-}
-
-async function handleQuickBlur(): Promise<void> {
-  if (!isQuickTyping.value) return;
-  await commitQuickInput(false);
-}
-
-async function startEditTask(task: DailyTask): Promise<void> {
-  closeQuickInput();
-  editingTaskId.value = task.id;
-  editDraft.value = formatDailyTaskLine(task);
-  editError.value = '';
-  await nextTick();
-  focusElAtEnd(resolveEditInput());
-}
-
-function cancelEditTask(): void {
-  editingTaskId.value = null;
-  editDraft.value = '';
-  editError.value = '';
-}
-
-async function handleEditEnter(task: DailyTask): Promise<void> {
-  if (editingTaskId.value !== task.id) return;
-  if (isBlankOrBarePrefix(editDraft.value)) {
-    cancelEditTask();
-    store.requestDeleteTask(task);
-    return;
+  // Cross-type conversion: task -> PersistentGoal
+  if (GOAL_PREFIX_RE.test(trimmed)) {
+    const rest = trimmed.replace(GOAL_PREFIX_RE, '').trim();
+    const parsedGoal = parsePersistentGoalInput(rest);
+    if (!parsedGoal.ok) {
+      store.pushToast(parsedGoal.error, 'error');
+      return { ok: false };
+    }
+    const goalInput = {
+      title: parsedGoal.title,
+      targetText: parsedGoal.targetText,
+      currentStep: parsedGoal.currentStep,
+      totalSteps: parsedGoal.totalSteps,
+      status: 'active' as const,
+    };
+    if (existingTask) {
+      await store.convertTaskToGoal(existingTask, goalInput);
+    } else {
+      const createdGoal = await goalStore.saveGoal(goalInput);
+      store.pushToast(`已添加跨周目标「${createdGoal.title}」`, 'success');
+    }
+    return { ok: true, kind: 'goal', removed: true };
   }
 
-  const parsed = parseShorthandTask(editDraft.value);
+  const classified = classifyQuickLine(trimmed);
+  if (classified.kind === 'empty') {
+    if (existingTask && !isBlur) store.requestDeleteTask(existingTask);
+    return { ok: true, removed: true };
+  }
+  if (classified.kind === 'invalid') {
+    store.pushToast(classified.error, 'error');
+    return { ok: false };
+  }
+
+  // Cross-type conversion: task -> DailyMemo
+  if (classified.kind === 'memo') {
+    const memoInput = {
+      memoDate: props.day.date,
+      content: classified.content,
+      reminderTime: classified.reminderTime,
+    };
+    const createdMemo = existingTask
+      ? await store.convertTaskToMemo(existingTask, memoInput)
+      : await store.saveMemo(memoInput);
+    return { ok: true, kind: 'memo', id: createdMemo.id };
+  }
+
+  const parsed = existingTask ? parseShorthandTask(trimmed) : classified.parsed;
   if (!parsed.ok) {
-    editError.value = parsed.error;
-    return;
+    store.pushToast(parsed.error, 'error');
+    return { ok: false };
   }
 
-  await store.saveTask({
-    id: task.id,
-    taskDate: task.taskDate,
+  const saved = await store.saveTask({
+    id: existingTask?.id,
+    taskDate: props.day.date,
     startTime: parsed.startTime,
     endTime: parsed.endTime,
     title: parsed.title,
     isDone: parsed.isDone,
-    sortOrder: task.sortOrder,
+    sortOrder: existingTask?.sortOrder,
   });
-  cancelEditTask();
+  return { ok: true, kind: 'task', id: saved.id };
 }
 
-async function handleEditBlur(task: DailyTask): Promise<void> {
-  if (editingTaskId.value !== task.id) return;
-  if (isBlankOrBarePrefix(editDraft.value)) {
-    cancelEditTask();
-    return;
+async function handleSubmit(
+  raw: string,
+  existingTask: DailyTask | null,
+  keepOpen: boolean
+): Promise<boolean> {
+  const res = await commitTaskLine(raw, existingTask, false);
+  if (!res.ok) {
+    return false;
   }
-
-  const parsed = parseShorthandTask(editDraft.value);
-  if (!parsed.ok) {
-    editError.value = parsed.error;
-    return;
+  if (res.removed || !keepOpen || res.kind === 'goal') {
+    docEditor.stop();
+    return true;
   }
+  newEditorNonce.value += 1;
+  docEditor.start(res.kind === 'memo' ? 'memo' : 'task', 'new', props.day.date);
+  return true;
+}
 
-  await store.saveTask({
-    id: task.id,
-    taskDate: task.taskDate,
-    startTime: parsed.startTime,
-    endTime: parsed.endTime,
-    title: parsed.title,
-    isDone: parsed.isDone,
-    sortOrder: task.sortOrder,
-  });
-  cancelEditTask();
+async function handleBlurSubmit(raw: string, existingTask: DailyTask | null): Promise<boolean> {
+  const sessionSeq = docEditor.activeSeq;
+  const res = await commitTaskLine(raw, existingTask, true);
+  if (!res.ok) {
+    return false;
+  }
+  docEditor.stopIfSeq(sessionSeq);
+  return true;
+}
+
+async function handleMoveVertical(
+  raw: string,
+  existingTask: DailyTask | null,
+  delta: -1 | 1
+): Promise<boolean> {
+  const res = await commitTaskLine(raw, existingTask, true);
+  if (!res.ok) return false;
+  docEditor.moveVertical(
+    props.day.date,
+    res.kind === 'memo' ? 'memo' : 'task',
+    res.id ?? existingTask?.id ?? 'new',
+    delta
+  );
+  return true;
+}
+
+async function handleReschedule(
+  raw: string,
+  task: DailyTask,
+  deltaDays: -1 | 1
+): Promise<boolean> {
+  const res = await commitTaskLine(raw, task, true);
+  if (!res.ok) return false;
+  if (res.removed) {
+    docEditor.stop();
+    return true;
+  }
+  await docEditor.rescheduleItem(
+    res.kind === 'memo' ? 'memo' : 'task',
+    res.id ?? task.id,
+    props.day.date,
+    deltaDays
+  );
+  return true;
+}
+
+async function handleReorder(raw: string, task: DailyTask, delta: -1 | 1): Promise<boolean> {
+  const res = await commitTaskLine(raw, task, true);
+  if (!res.ok) return false;
+  if (res.removed || res.kind !== 'task') {
+    docEditor.stop();
+    return true;
+  }
+  const ids = tasks.value.map((t) => t.id);
+  const idx = ids.indexOf(task.id);
+  const targetIdx = idx + delta;
+  if (idx === -1 || targetIdx < 0 || targetIdx >= ids.length) return false;
+  [ids[idx], ids[targetIdx]] = [ids[targetIdx], ids[idx]];
+  await store.reorderTasks(props.day.date, ids);
+  docEditor.start('task', task.id, props.day.date);
+  return false;
+}
+
+function handleBackspaceEmpty(existingTask: DailyTask | null): void {
+  const targetId = existingTask?.id ?? 'new';
+  if (existingTask) {
+    store.requestDeleteTask(existingTask);
+  }
+  docEditor.moveVertical(props.day.date, 'task', targetId, -1);
 }
 
 function handleTaskDragStart(task: DailyTask, e: DragEvent): void {
-  if (editingTaskId.value === task.id || !e.dataTransfer) return;
+  if (docEditor.isEditing('task', task.id, props.day.date) || !e.dataTransfer) return;
   draggingId.value = task.id;
+  store.setDraggingTask({ id: task.id, fromDate: task.taskDate });
   e.dataTransfer.effectAllowed = 'move';
   e.dataTransfer.setData(
     'application/x-localschedule-task',
@@ -230,6 +293,7 @@ async function handleTaskDrop(targetTask: DailyTask, e: DragEvent): Promise<void
   const indicator = dropIndicator.value;
   draggingId.value = null;
   dropIndicator.value = null;
+  store.setDraggingTask(null);
 
   if (sourceId === targetTask.id) return;
   const ids = tasks.value.map((t) => t.id);
@@ -238,9 +302,7 @@ async function handleTaskDrop(targetTask: DailyTask, e: DragEvent): Promise<void
   ids.splice(fromIdx, 1);
   let insertIdx = ids.indexOf(targetTask.id);
   if (insertIdx === -1) return;
-  if (indicator?.position === 'after') {
-    insertIdx += 1;
-  }
+  if (indicator?.position === 'after') insertIdx += 1;
   ids.splice(insertIdx, 0, sourceId);
   await store.reorderTasks(props.day.date, ids);
 }
@@ -248,16 +310,15 @@ async function handleTaskDrop(targetTask: DailyTask, e: DragEvent): Promise<void
 function handleTaskDragEnd(): void {
   draggingId.value = null;
   dropIndicator.value = null;
+  store.setDraggingTask(null);
 }
 </script>
 
 <template>
   <div
-    class="tasks-cell"
-    :class="{
-      'is-today': day.isToday,
-      'is-weekend': day.isWeekend,
-    }"
+    class="tasks-zone"
+    :class="{ 'is-focused-zone': isFocused }"
+    @pointerdown="handleZonePointerDown"
     @click="handleBlankClick()"
   >
     <ul v-if="tasks.length > 0" class="task-list">
@@ -265,11 +326,14 @@ function handleTaskDragEnd(): void {
         v-for="task in tasks"
         :key="task.id"
         :data-drag-id="task.id"
-        :draggable="editingTaskId !== task.id"
-        class="task-card"
+        :draggable="!docEditor.isEditing('task', task.id, day.date)"
+        class="task-row"
         :class="{
           'is-done': task.isDone,
-          'is-editing': editingTaskId === task.id,
+          'is-now': statusFor(task).isNow,
+          'is-overdue': statusFor(task).isOverdue,
+          'is-conflict': statusFor(task).isConflict,
+          'is-editing': docEditor.isEditing('task', task.id, day.date),
           'is-dragging': draggingId === task.id,
           'drag-over-before': dropIndicator?.id === task.id && dropIndicator.position === 'before',
           'drag-over-after': dropIndicator?.id === task.id && dropIndicator.position === 'after',
@@ -279,30 +343,32 @@ function handleTaskDragEnd(): void {
         @dragleave="handleTaskDragLeave(task, $event)"
         @drop="handleTaskDrop(task, $event)"
         @dragend="handleTaskDragEnd"
-        @click.stop
+        @click.stop="handleRowClick()"
+        @dblclick.stop="handleStartEdit(task)"
       >
-        <div v-if="editingTaskId === task.id" class="doc-input-wrap inline-edit" data-no-drag>
-          <input
-            ref="editInputRef"
-            v-model="editDraft"
-            type="text"
-            class="doc-line-input"
-            :class="{ 'has-error': Boolean(editError) }"
-            placeholder="【】9-10｜任务"
-            @input="editError = ''"
-            @keydown.enter.prevent="handleEditEnter(task)"
-            @keydown.esc.stop="cancelEditTask()"
-            @blur="handleEditBlur(task)"
-          />
-          <p v-if="editError" class="doc-feedback error">{{ editError }}</p>
-        </div>
+        <DocLineEditor
+          v-if="docEditor.isEditing('task', task.id, day.date)"
+          :initial-value="formatDailyTaskLine(task)"
+          origin-kind="task"
+          :date="day.date"
+          :existing-day-tasks="tasks"
+          :self-task-id="task.id"
+          placeholder="【】9-10｜任务名"
+          @submit="(raw, keep) => handleSubmit(raw, task, keep)"
+          @blur-submit="(raw) => handleBlurSubmit(raw, task)"
+          @cancel="docEditor.stop()"
+          @move-vertical="(raw, delta) => handleMoveVertical(raw, task, delta)"
+          @reorder="(raw, delta) => handleReorder(raw, task, delta)"
+          @reschedule="(raw, delta) => handleReschedule(raw, task, delta)"
+          @backspace-empty="handleBackspaceEmpty(task)"
+        />
 
         <template v-else>
           <button
             type="button"
             class="check-box task-check"
             :class="{ checked: task.isDone }"
-            :title="task.isDone ? '取消完成' : '完成'"
+            :title="task.isDone ? '取消完成' : '标记完成'"
             :aria-label="task.isDone ? '取消完成' : '标记完成'"
             @click.stop="store.toggleTaskDone(task)"
             @dblclick.stop
@@ -311,73 +377,65 @@ function handleTaskDragEnd(): void {
             <Check v-else :size="9" :stroke-width="2.5" class="check-preview" />
           </button>
 
-          <div class="task-content" @dblclick.stop="startEditTask(task)">
-            <div class="task-time tabular-nums">
-              {{ formatCompactRange(task.startTime, task.endTime) }}
+          <div
+            class="task-content"
+            title="双击编辑 · 拖动可跨天改期或转跨周目标"
+          >
+            <div class="task-time-row tabular-nums">
+              <span class="task-time">{{ task.startTime }}–{{ task.endTime }}</span>
+              <span v-if="statusFor(task).isNow" class="status-tag is-now">· 进行中</span>
+              <span v-else-if="statusFor(task).isOverdue" class="status-tag is-overdue">· 未完成</span>
             </div>
             <div class="task-title">{{ task.title }}</div>
           </div>
 
-          <div class="item-actions" @dblclick.stop>
-            <button
-              type="button"
-              class="icon-btn check-action"
-              :class="{ active: task.isDone }"
-              :title="task.isDone ? '取消完成' : '完成'"
-              :aria-label="task.isDone ? '取消完成' : '完成'"
-              @click.stop="store.toggleTaskDone(task)"
-            >
-              <Check :size="11" :stroke-width="2.4" />
-            </button>
-            <button
-              type="button"
-              class="icon-btn danger"
-              title="删除"
-              aria-label="删除"
-              @click.stop="store.requestDeleteTask(task)"
-            >
-              <Trash2 :size="11" />
-            </button>
-          </div>
+          <button
+            type="button"
+            class="row-del-btn"
+            title="删除"
+            aria-label="删除"
+            @click.stop="store.requestDeleteTask(task)"
+            @dblclick.stop
+          >
+            <Trash2 :size="11.5" />
+          </button>
         </template>
       </li>
     </ul>
 
-    <div v-if="isQuickTyping" class="doc-input-wrap" @click.stop>
-      <input
-        ref="quickInputRef"
-        v-model="quickDraft"
-        type="text"
-        class="doc-line-input"
-        :class="{ 'has-error': Boolean(quickError) }"
-        placeholder="【】9-10｜任务 或 - 备忘"
-        @input="handleQuickInput()"
-        @keydown.enter.prevent="handleQuickEnter()"
-        @keydown.esc.stop="closeQuickInput()"
-        @blur="handleQuickBlur()"
-      />
-      <p v-if="quickError" class="doc-feedback error">{{ quickError }}</p>
-    </div>
+    <DocLineEditor
+      v-if="isAddingNew"
+      :key="`new-task-${day.date}-${newEditorNonce}`"
+      initial-value="【】"
+      origin-kind="task"
+      :date="day.date"
+      :existing-day-tasks="tasks"
+      :is-new="true"
+      placeholder="【】9-10｜周会（或 · 备忘 / 目标：...）"
+      @submit="(raw, keep) => handleSubmit(raw, null, keep)"
+      @blur-submit="(raw) => handleBlurSubmit(raw, null)"
+      @cancel="docEditor.stop()"
+      @move-vertical="(raw, delta) => handleMoveVertical(raw, null, delta)"
+      @backspace-empty="handleBackspaceEmpty(null)"
+    />
 
-    <div v-else class="blank-affordance">
-      <span>【】9-10｜</span>
-    </div>
+    <div v-if="tasks.length === 0 && !isAddingNew" class="empty-day">留白</div>
+
+    <div v-if="isFocused && !isAddingNew" class="zone-hint">点击空白书写 · 【】自动预填</div>
   </div>
 </template>
 
 <style scoped>
-.tasks-cell {
+.tasks-zone {
   flex: 1;
-  min-height: 98px;
-  min-width: 0;
-  padding: 6px 10px 8px;
+  min-height: 76px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  background: transparent;
-  border-bottom: 1px dashed rgba(31, 36, 43, 0.09);
+  padding: 0 8px 8px;
+}
+
+.tasks-zone.is-focused-zone {
   cursor: text;
-  transition: background-color 0.14s ease;
 }
 
 .task-list {
@@ -386,188 +444,156 @@ function handleTaskDragEnd(): void {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 2px;
 }
 
-.task-card {
+.task-row {
   position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  padding: 6px 8px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-task-card);
-  border-left: 2.5px solid var(--accent-border);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-task-card);
-  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  display: grid;
+  grid-template-columns: 18px 1fr auto;
+  gap: 8px;
+  align-items: start;
+  padding: 7px 6px;
+  border-radius: 8px;
+  transition: background-color 0.14s ease, opacity 0.14s ease;
+}
+
+.task-row:not(.is-editing):hover {
+  background: var(--bg-hover);
+}
+
+.task-row[draggable='true'] {
   cursor: grab;
 }
 
-.task-card:active {
-  cursor: grabbing;
-}
-
-.task-card.is-editing {
+.task-row.is-editing {
+  display: block;
   padding: 0;
-  background: transparent;
-  border: none;
-  box-shadow: none;
   cursor: default;
 }
 
-.task-card:hover:not(.is-editing) {
-  background: #fcfcfd;
-  border-color: var(--accent-border);
-  border-left-color: var(--accent);
-  box-shadow: var(--shadow-xs);
+.task-row.is-now {
+  background: var(--seal-soft);
 }
 
-.tasks-cell.is-today .task-card:hover:not(.is-editing) {
-  background: #f8fbff;
+.task-row.is-conflict::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 9px;
+  bottom: 9px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--seal);
 }
 
-.task-card.is-done {
-  background: var(--success-soft);
-  border-color: var(--success-border);
-  border-left-color: var(--success);
-  opacity: 0.88;
-}
-
-.task-card.is-done:hover:not(.is-editing) {
-  background: #e5f1eb;
-  border-color: var(--success-border);
-  border-left-color: var(--success);
+.task-row.is-dragging {
+  opacity: 0.35;
 }
 
 .task-check {
   margin-top: 2px;
-  width: 15px;
-  height: 15px;
 }
 
 .task-content {
-  flex: 1;
   min-width: 0;
+  cursor: text;
+}
+
+.task-time-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px;
+  line-height: 1.3;
 }
 
 .task-time {
-  display: inline-block;
   font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-medium);
-  letter-spacing: 0;
+  font-size: 10.5px;
   color: var(--accent);
-  background: var(--accent-soft);
-  border: 1px solid rgba(74, 100, 130, 0.14);
-  padding: 1.5px 6px;
-  border-radius: 4px;
-  margin-bottom: 3px;
-  line-height: 1.25;
+  letter-spacing: -0.01em;
 }
 
-.task-card.is-done .task-time {
-  background: rgba(255, 255, 255, 0.68);
-  border-color: transparent;
-  color: var(--text-tertiary);
-  text-decoration: line-through;
+.task-row.is-conflict .task-time {
+  color: var(--seal);
+}
+
+.status-tag {
+  font-size: 10.5px;
+  font-family: var(--font-sans);
+}
+
+.status-tag.is-now {
+  color: var(--seal);
+}
+
+.status-tag.is-overdue {
+  color: var(--warning);
 }
 
 .task-title {
-  font-size: var(--text-base);
-  font-weight: var(--weight-regular);
-  line-height: 1.5;
-  letter-spacing: 0;
+  margin-top: 1px;
+  font-size: 13px;
+  line-height: 1.42;
   color: var(--text-ink);
   word-break: break-word;
 }
 
-.task-card.is-done .task-title {
-  color: var(--text-tertiary);
-  font-weight: var(--weight-regular);
+.task-row.is-done .task-title,
+.task-row.is-done .task-time {
+  color: var(--text-muted);
+}
+
+.task-row.is-done .task-title {
   text-decoration: line-through;
+  text-decoration-color: var(--text-muted);
 }
 
-.item-actions {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  opacity: 0;
-  display: flex;
-  align-items: center;
-  gap: 1px;
-  background: rgba(255, 255, 255, 0.96);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-xs);
-  padding: 1px;
-  box-shadow: var(--shadow-xs);
-  transition: opacity 0.12s ease;
-}
-
-.item-actions .icon-btn {
+.row-del-btn {
   width: 20px;
   height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
 }
 
-.task-card:hover .item-actions {
+.task-row:hover .row-del-btn {
   opacity: 1;
 }
 
-.doc-input-wrap {
-  margin-top: 2px;
-  padding: 4px 6px;
-  border-radius: var(--radius-xs);
-  background: var(--bg-surface);
-  border: 1px solid var(--accent-border);
-  box-shadow: 0 0 0 2.5px var(--accent-ring);
-  width: 100%;
-}
-
-.doc-input-wrap.inline-edit {
-  margin-top: 0;
-}
-
-.doc-line-input {
-  width: 100%;
-  border: none;
-  background: transparent;
-  padding: 2px 0;
-  font-size: var(--text-base);
-  line-height: 1.45;
-  color: var(--text-primary);
-  outline: none;
-}
-
-.doc-line-input::placeholder {
-  color: var(--text-tertiary);
-}
-
-.doc-line-input.has-error {
+.row-del-btn:hover {
+  background: var(--danger-soft);
   color: var(--danger);
 }
 
-.doc-feedback {
-  margin: 2px 0 0;
-  font-size: var(--text-xs);
-  line-height: 1.35;
-  color: var(--text-tertiary);
-}
-
-.doc-feedback.error {
-  color: var(--danger);
-}
-
-.blank-affordance {
-  margin-top: auto;
-  padding: 4px 4px 0;
-  font-size: var(--text-xs);
-  color: var(--text-placeholder);
-  opacity: 0;
-  transition: opacity 0.14s ease;
+.empty-day {
+  padding: 16px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-style: italic;
+  font-family: var(--font-display);
   user-select: none;
 }
 
-.tasks-cell:hover .blank-affordance {
+.zone-hint {
+  margin-top: auto;
+  padding: 8px 6px 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  pointer-events: none;
+  user-select: none;
+}
+
+.tasks-zone:hover .zone-hint {
   opacity: 1;
 }
 </style>

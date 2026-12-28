@@ -333,6 +333,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_week,
             commands::get_day,
+            commands::list_date_activity,
             commands::upsert_focus,
             commands::delete_focus,
             commands::upsert_task,

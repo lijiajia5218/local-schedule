@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { Check, ChevronDown, Minus, Pause, Plus, XCircle } from 'lucide-vue-next';
 import { formatGoalDuration } from '@/core/goalParser';
 import { useGoalStore } from '@/stores/goalStore';
+import { useScheduleStore } from '@/stores/scheduleStore';
 import type { PersistentGoal } from '@/types/schedule';
 
 const props = defineProps<{
@@ -10,6 +11,7 @@ const props = defineProps<{
 }>();
 
 const goalStore = useGoalStore();
+const scheduleStore = useScheduleStore();
 
 const isExpanded = computed(() => goalStore.expandedGoalId === props.goal.id);
 const isCompleting = computed(() => Boolean(goalStore.completingGoalIds[props.goal.id]));
@@ -18,31 +20,19 @@ const hasSteps = computed(
   () => props.goal.totalSteps != null && props.goal.currentStep != null && props.goal.totalSteps > 0
 );
 
-const RING_RADIUS = 9.5;
-const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+const usePips = computed(() => hasSteps.value && (props.goal.totalSteps ?? 0) <= 8);
 
-const ringProgress = computed(() => {
+const progressPct = computed(() => {
   if (!hasSteps.value) return 0;
-  return Math.min(1, Math.max(0, (props.goal.currentStep ?? 0) / (props.goal.totalSteps ?? 1)));
+  return Math.min(
+    100,
+    Math.max(0, Math.round(((props.goal.currentStep ?? 0) / (props.goal.totalSteps ?? 1)) * 100))
+  );
 });
 
-const ringOffset = computed(() => RING_CIRCUMFERENCE * (1 - ringProgress.value));
-
-const durationLabel = computed(
-  () => formatGoalDuration(props.goal.startedAt || props.goal.createdAt).label
+const durationInfo = computed(() =>
+  formatGoalDuration(props.goal.startedAt || props.goal.createdAt)
 );
-
-const metaParts = computed(() => {
-  const parts: string[] = [];
-  if (hasSteps.value) {
-    parts.push(`${props.goal.currentStep}/${props.goal.totalSteps}`);
-  }
-  if (props.goal.targetText) {
-    parts.push(props.goal.targetText);
-  }
-  parts.push(durationLabel.value);
-  return parts.join(' · ');
-});
 
 const draftTitle = ref(props.goal.title);
 const draftTarget = ref(props.goal.targetText ?? '');
@@ -83,7 +73,17 @@ async function commitMetaEdit(): Promise<void> {
   });
 }
 
-async function handleRingClick(): Promise<void> {
+async function handlePipClick(index: number): Promise<void> {
+  if (!hasSteps.value || isCompleting.value) return;
+  const current = props.goal.currentStep ?? 0;
+  const target = current === index + 1 ? index : index + 1;
+  const delta = target - current;
+  if (delta !== 0) {
+    await goalStore.stepGoalProgress(props.goal, delta);
+  }
+}
+
+async function handleQuickComplete(): Promise<void> {
   if (isCompleting.value) return;
   if (hasSteps.value) {
     await goalStore.stepGoalProgress(props.goal, 1);
@@ -92,7 +92,7 @@ async function handleRingClick(): Promise<void> {
   }
 }
 
-async function enableProgressRing(): Promise<void> {
+async function enableProgressSteps(): Promise<void> {
   await goalStore.saveGoal({
     id: props.goal.id,
     title: props.goal.title,
@@ -123,7 +123,7 @@ async function adjustTotalSteps(delta: number): Promise<void> {
   });
 }
 
-async function removeProgressRing(): Promise<void> {
+async function removeProgressSteps(): Promise<void> {
   await goalStore.saveGoal({
     id: props.goal.id,
     title: props.goal.title,
@@ -140,137 +140,183 @@ async function removeProgressRing(): Promise<void> {
 
 <template>
   <article
-    class="goal-card"
+    class="goal-item"
     :class="{
       'is-expanded': isExpanded,
       'is-completing': isCompleting,
     }"
   >
     <div class="goal-summary" @click="goalStore.toggleGoalAccordion(goal.id)">
-      <button
-        type="button"
-        class="ring-trigger"
-        :class="{ 'is-done': isCompleting, 'is-dot': !hasSteps }"
-        :title="hasSteps ? '点击推进进度 +1' : '点击标记完成'"
-        @click.stop="handleRingClick"
-      >
-        <svg v-if="hasSteps" class="ring-svg" viewBox="0 0 24 24" width="24" height="24">
-          <circle
-            class="ring-track"
-            cx="12"
-            cy="12"
-            :r="RING_RADIUS"
-            fill="none"
-            stroke-width="2"
-          />
-          <circle
-            class="ring-fill"
-            cx="12"
-            cy="12"
-            :r="RING_RADIUS"
-            fill="none"
-            stroke-width="2"
-            stroke-linecap="round"
-            :stroke-dasharray="RING_CIRCUMFERENCE"
-            :stroke-dashoffset="ringOffset"
-          />
-        </svg>
-        <span v-if="hasSteps && !isCompleting" class="ring-num tabular-nums">
-          {{ goal.currentStep }}
-        </span>
-        <Check v-else-if="isCompleting" :size="12" :stroke-width="2.6" class="ring-check" />
-        <span v-else class="dot-marker" />
-      </button>
+      <div class="goal-top-row">
+        <button
+          v-if="!hasSteps"
+          type="button"
+          class="goal-check"
+          :class="{ checked: isCompleting }"
+          title="点击标记完成"
+          aria-label="标记完成"
+          @click.stop="handleQuickComplete()"
+        >
+          <Check :size="9.5" :stroke-width="3" />
+        </button>
 
-      <div class="goal-body">
-        <div class="goal-title">{{ goal.title }}</div>
-        <div class="goal-meta tabular-nums">{{ metaParts }}</div>
+        <span class="goal-title">{{ goal.title }}</span>
+
+        <ChevronDown
+          :size="13"
+          :stroke-width="1.8"
+          class="expand-chevron"
+          :class="{ 'is-open': isExpanded }"
+        />
       </div>
 
-      <ChevronDown class="goal-chevron" :size="14" :stroke-width="1.8" />
+      <div class="goal-meta-row">
+        <div
+          v-if="usePips"
+          class="goal-pips"
+          :title="`进度 ${goal.currentStep}/${goal.totalSteps}，点击调整`"
+          @click.stop
+        >
+          <button
+            v-for="n in goal.totalSteps ?? 0"
+            :key="n"
+            type="button"
+            class="pip-btn"
+            :class="{ 'is-on': n <= (goal.currentStep ?? 0) }"
+            :aria-label="`设置进度为 ${n}/${goal.totalSteps}`"
+            @click="handlePipClick(n - 1)"
+          />
+          <span class="pip-ratio tabular-nums">{{ goal.currentStep }}/{{ goal.totalSteps }}</span>
+        </div>
+
+        <button
+          v-else-if="hasSteps"
+          type="button"
+          class="goal-bar-wrap"
+          :title="`进度 ${goal.currentStep}/${goal.totalSteps}，点击 +1`"
+          @click.stop="handleQuickComplete()"
+        >
+          <span class="goal-bar-track">
+            <span class="goal-bar-fill" :style="{ width: `${progressPct}%` }" />
+          </span>
+          <span class="pip-ratio tabular-nums">{{ goal.currentStep }}/{{ goal.totalSteps }}</span>
+        </button>
+
+        <span
+          v-else
+          class="goal-duration"
+          :class="{ 'is-stale': durationInfo.isStale }"
+        >
+          {{ durationInfo.label }}
+        </span>
+
+        <span v-if="goal.targetText" class="goal-due">@{{ goal.targetText }}</span>
+      </div>
     </div>
 
-    <div class="goal-accordion" :aria-hidden="!isExpanded">
-      <div class="goal-accordion-inner">
-        <div class="accordion-content">
-          <div class="field-row">
+    <div class="goal-drawer-wrap" :class="{ 'is-open': isExpanded }">
+      <div class="goal-drawer-inner">
+        <div class="goal-drawer-body">
+          <div class="drawer-field">
             <input
               v-model="draftTitle"
               type="text"
-              class="inline-input title-input"
-              placeholder="目标名称"
-              @blur="commitMetaEdit"
-              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+              class="drawer-input"
+              placeholder="目标标题"
+              @focus="scheduleStore.beginInlineEdit()"
+              @blur="
+                scheduleStore.endInlineEdit();
+                commitMetaEdit();
+              "
+              @keydown.enter="($event.target as HTMLInputElement).blur()"
             />
           </div>
 
-          <div class="field-row">
+          <div class="drawer-field">
             <input
               v-model="draftTarget"
               type="text"
-              class="inline-input target-input"
-              placeholder="预期节点（如：本月底前、Q4）"
-              @blur="commitMetaEdit"
-              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+              class="drawer-input drawer-input-sm"
+              placeholder="预期节点（如 12/25前、月底前）"
+              @focus="scheduleStore.beginInlineEdit()"
+              @blur="
+                scheduleStore.endInlineEdit();
+                commitMetaEdit();
+              "
+              @keydown.enter="($event.target as HTMLInputElement).blur()"
             />
           </div>
 
-          <div class="field-row">
+          <div class="drawer-field">
             <textarea
               v-model="draftNote"
-              class="inline-textarea"
               rows="2"
-              placeholder="进展备注或阶段拆解…"
-              @blur="commitMetaEdit"
+              class="drawer-textarea"
+              placeholder="写一点推进备注、进展或卡点…"
+              @focus="scheduleStore.beginInlineEdit()"
+              @blur="
+                scheduleStore.endInlineEdit();
+                commitMetaEdit();
+              "
             />
           </div>
 
-          <div class="stepper-row">
+          <div class="progress-control-row">
             <template v-if="hasSteps">
-              <span class="stepper-label">进度计数</span>
-              <div class="stepper-controls">
+              <div class="stepper-group">
+                <span class="ctrl-label">进度</span>
                 <button
                   type="button"
-                  class="step-btn"
-                  title="当前进度 -1"
+                  class="mini-step-btn"
                   :disabled="(goal.currentStep ?? 0) <= 0"
-                  @click.stop="goalStore.stepGoalProgress(goal, -1)"
+                  title="进度 -1"
+                  @click="goalStore.stepGoalProgress(goal, -1)"
                 >
                   <Minus :size="11" />
                 </button>
-                <span class="step-val tabular-nums">
+                <span class="step-readout tabular-nums">
                   {{ goal.currentStep }} / {{ goal.totalSteps }}
                 </span>
                 <button
                   type="button"
-                  class="step-btn"
-                  title="当前进度 +1"
-                  @click.stop="goalStore.stepGoalProgress(goal, 1)"
+                  class="mini-step-btn"
+                  title="进度 +1"
+                  @click="goalStore.stepGoalProgress(goal, 1)"
                 >
                   <Plus :size="11" />
                 </button>
+              </div>
+              <div class="total-group">
                 <button
                   type="button"
-                  class="step-text-btn"
+                  class="text-link-btn"
+                  title="减少总步数"
+                  @click="adjustTotalSteps(-1)"
+                >
+                  总-1
+                </button>
+                <button
+                  type="button"
+                  class="text-link-btn"
                   title="增加总步数"
-                  @click.stop="adjustTotalSteps(1)"
+                  @click="adjustTotalSteps(1)"
                 >
                   总+1
                 </button>
                 <button
                   type="button"
-                  class="step-text-btn is-muted"
-                  title="移除计数环"
-                  @click.stop="removeProgressRing"
+                  class="text-link-btn is-muted"
+                  title="关闭步数计数"
+                  @click="removeProgressSteps"
                 >
-                  取消计数
+                  关闭
                 </button>
               </div>
             </template>
             <template v-else>
-              <button type="button" class="enable-ring-btn" @click.stop="enableProgressRing">
-                <Plus :size="12" />
-                <span>启用进度计数环 (0/3)</span>
+              <button type="button" class="enable-ring-btn" @click="enableProgressSteps">
+                <Plus :size="11.5" />
+                <span>开启进度计数 (0/3)</span>
               </button>
             </template>
           </div>
@@ -278,26 +324,29 @@ async function removeProgressRing(): Promise<void> {
           <div class="lifecycle-actions">
             <button
               type="button"
-              class="life-btn is-done-btn"
-              @click.stop="goalStore.transitionStatus(goal, 'done')"
-            >
-              <Check :size="12" />
-              <span>完成</span>
-            </button>
-            <button
-              type="button"
               class="life-btn"
-              @click.stop="goalStore.transitionStatus(goal, 'paused')"
+              title="暂搁此目标（可在归档中恢复）"
+              @click="goalStore.transitionStatus(goal, 'paused')"
             >
-              <Pause :size="12" />
+              <Pause :size="11.5" />
               <span>暂搁</span>
             </button>
             <button
               type="button"
-              class="life-btn is-drop-btn"
-              @click.stop="goalStore.transitionStatus(goal, 'dropped')"
+              class="life-btn is-done"
+              title="标记已完成并归档"
+              @click="goalStore.transitionStatus(goal, 'done')"
             >
-              <XCircle :size="12" />
+              <Check :size="11.5" />
+              <span>完成</span>
+            </button>
+            <button
+              type="button"
+              class="life-btn is-drop"
+              title="标记为已放弃并归档"
+              @click="goalStore.transitionStatus(goal, 'dropped')"
+            >
+              <XCircle :size="11.5" />
               <span>放弃</span>
             </button>
           </div>
@@ -308,210 +357,228 @@ async function removeProgressRing(): Promise<void> {
 </template>
 
 <style scoped>
-.goal-card {
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.72);
-  border: 1px solid rgba(31, 36, 43, 0.065);
-  transition:
-    background-color 0.24s ease,
-    border-color 0.24s ease,
-    box-shadow 0.24s ease,
-    opacity 0.45s var(--ease-fluid),
-    transform 0.45s var(--ease-fluid);
+.goal-item {
+  border-top: 1px solid var(--border-hairline);
+  padding: 9px 0;
+  transition: opacity 0.25s var(--ease-fluid);
 }
 
-.goal-card:hover {
-  background: rgba(255, 255, 255, 0.94);
-  border-color: rgba(74, 100, 130, 0.18);
+.goal-item:first-child {
+  border-top: none;
+  padding-top: 2px;
 }
 
-.goal-card.is-expanded {
-  background: #ffffff;
-  border-color: rgba(74, 100, 130, 0.24);
-  box-shadow: 0 4px 14px rgba(31, 36, 43, 0.05);
-}
-
-.goal-card.is-completing {
-  background: var(--success-soft);
-  border-color: rgba(70, 131, 103, 0.3);
-  opacity: 0.22;
-  transform: translateY(-4px) scale(0.98);
+.goal-item.is-completing {
+  opacity: 0.55;
 }
 
 .goal-summary {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 10px 10px 9px;
   cursor: pointer;
-  user-select: none;
+  border-radius: 8px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  transition: background-color 0.14s ease;
 }
 
-.ring-trigger {
-  position: relative;
-  width: 24px;
-  height: 24px;
+.goal-summary:hover {
+  background: var(--bg-hover);
+}
+
+.goal-top-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.goal-check {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
   flex-shrink: 0;
-  margin-top: 1px;
-  border: none;
-  padding: 0;
   border-radius: 50%;
+  border: 1.5px solid var(--check-border);
   background: transparent;
+  color: transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  cursor: pointer;
-  transition: transform 0.2s var(--ease-bounce), background-color 0.18s ease;
+  transition: all 0.16s ease;
 }
 
-.ring-trigger:hover {
-  transform: scale(1.08);
-  background: rgba(74, 100, 130, 0.08);
-}
-
-.ring-trigger:active {
-  transform: scale(0.94);
-}
-
-.ring-svg {
-  transform: rotate(-90deg);
-}
-
-.ring-track {
-  stroke: rgba(31, 36, 43, 0.1);
-}
-
-.ring-fill {
-  stroke: var(--accent);
-  transition:
-    stroke-dashoffset 0.44s var(--ease-fluid),
-    stroke 0.26s ease;
-}
-
-.ring-trigger.is-done .ring-fill {
-  stroke: var(--success);
-}
-
-.ring-num {
-  position: absolute;
-  font-size: 9.5px;
-  font-weight: 600;
-  color: var(--accent);
-  line-height: 1;
-}
-
-.ring-check {
-  position: absolute;
+.goal-check:hover {
+  border-color: var(--success);
+  background: var(--success-soft);
   color: var(--success);
 }
 
-.ring-trigger.is-dot {
-  border: 1.5px solid rgba(74, 100, 130, 0.34);
-  background: rgba(255, 255, 255, 0.7);
-}
-
-.ring-trigger.is-dot:hover {
+.goal-check.checked {
   border-color: var(--success);
-  background: var(--success-soft);
-}
-
-.dot-marker {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-  transition: background-color 0.2s ease, transform 0.2s ease;
-}
-
-.ring-trigger.is-dot:hover .dot-marker {
   background: var(--success);
-  transform: scale(1.2);
-}
-
-.goal-body {
-  flex: 1;
-  min-width: 0;
+  color: #ffffff;
 }
 
 .goal-title {
+  flex: 1;
+  min-width: 0;
   font-size: 13px;
   font-weight: 500;
-  line-height: 1.38;
-  color: var(--text-primary);
+  line-height: 1.4;
+  color: var(--text-ink);
   word-break: break-word;
 }
 
-.goal-meta {
-  margin-top: 3px;
-  font-size: 11px;
-  line-height: 1.3;
-  color: var(--text-tertiary);
-}
-
-.goal-chevron {
+.expand-chevron {
   flex-shrink: 0;
   margin-top: 3px;
   color: var(--text-muted);
-  transition: transform 0.32s var(--ease-fluid), color 0.2s ease;
+  opacity: 0;
+  transition: transform 0.24s var(--ease-fluid), opacity 0.15s ease;
 }
 
-.goal-card.is-expanded .goal-chevron {
+.goal-summary:hover .expand-chevron,
+.goal-item.is-expanded .expand-chevron {
+  opacity: 1;
+}
+
+.expand-chevron.is-open {
   transform: rotate(180deg);
   color: var(--accent);
 }
 
-.goal-accordion {
-  display: grid;
-  grid-template-rows: 0fr;
-  transition: grid-template-rows 0.34s var(--ease-fluid);
+.goal-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
 }
 
-.goal-card.is-expanded .goal-accordion {
-  grid-template-rows: 1fr;
+.goal-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
 }
 
-.goal-accordion-inner {
+.pip-btn {
+  width: 13px;
+  height: 4px;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  background: var(--border-strong);
+  transition: background-color 0.18s ease, transform 0.12s ease;
+}
+
+.pip-btn:hover {
+  transform: scaleY(1.35);
+}
+
+.pip-btn.is-on {
+  background: var(--text-ink);
+}
+
+.pip-ratio {
+  margin-left: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+
+.goal-bar-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  padding: 0;
+}
+
+.goal-bar-track {
+  width: 58px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border-strong);
   overflow: hidden;
 }
 
-.accordion-content {
-  padding: 2px 10px 10px 10px;
-  border-top: 1px solid rgba(31, 36, 43, 0.055);
+.goal-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--text-ink);
+  border-radius: 2px;
+  transition: width 0.28s var(--ease-fluid);
+}
+
+.goal-duration {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.goal-duration.is-stale {
+  color: var(--warning);
+}
+
+.goal-due {
+  font-size: 11px;
+  color: var(--warning);
+  white-space: nowrap;
+}
+
+/* Smooth 0fr <-> 1fr Accordion */
+.goal-drawer-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.3s var(--ease-fluid);
+}
+
+.goal-drawer-wrap.is-open {
+  grid-template-rows: 1fr;
+}
+
+.goal-drawer-inner {
+  overflow: hidden;
+}
+
+.goal-drawer-body {
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;
   gap: 7px;
 }
 
-.field-row {
-  display: flex;
-}
-
-.inline-input,
-.inline-textarea {
+.drawer-input,
+.drawer-textarea {
   width: 100%;
-  border: 1px solid rgba(31, 36, 43, 0.09);
+  border: 1px solid var(--border-hairline);
   border-radius: 6px;
-  background: var(--bg-surface-subtle);
-  padding: 5px 8px;
-  font-size: 12px;
+  background: var(--bg-surface-raised);
   color: var(--text-primary);
+  font-size: 12px;
+  padding: 5px 8px;
   outline: none;
-  transition: border-color 0.16s ease, background-color 0.16s ease;
+  transition: border-color 0.14s ease;
 }
 
-.inline-input:focus,
-.inline-textarea:focus {
-  border-color: var(--accent-border);
-  background: #ffffff;
+.drawer-input-sm {
+  font-size: 11.5px;
 }
 
-.inline-textarea {
-  resize: vertical;
-  min-height: 44px;
+.drawer-textarea {
+  resize: none;
   line-height: 1.45;
+  font-size: 11.5px;
 }
 
-.stepper-row {
+.drawer-input:focus,
+.drawer-textarea:focus {
+  border-color: var(--accent);
+}
+
+.progress-control-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -519,93 +586,103 @@ async function removeProgressRing(): Promise<void> {
   padding-top: 2px;
 }
 
-.stepper-label {
+.stepper-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ctrl-label {
   font-size: 11px;
   color: var(--text-tertiary);
 }
 
-.stepper-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.step-btn {
-  width: 22px;
-  height: 22px;
-  border: 1px solid var(--border-hairline);
+.mini-step-btn {
+  width: 20px;
+  height: 20px;
   border-radius: 5px;
-  background: #ffffff;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-raised);
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  cursor: pointer;
 }
 
-.step-btn:hover:not(:disabled) {
-  border-color: var(--accent-border);
+.mini-step-btn:hover:not(:disabled) {
+  border-color: var(--accent);
   color: var(--accent);
 }
 
-.step-btn:disabled {
-  opacity: 0.4;
+.mini-step-btn:disabled {
+  opacity: 0.35;
   cursor: not-allowed;
 }
 
-.step-val {
-  min-width: 34px;
-  text-align: center;
-  font-size: 11.5px;
-  font-weight: 500;
+.step-readout {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
   color: var(--text-primary);
+  min-width: 32px;
+  text-align: center;
 }
 
-.step-text-btn,
-.enable-ring-btn {
-  border: none;
-  background: transparent;
-  padding: 2px 5px;
-  border-radius: 4px;
-  font-size: 11px;
-  color: var(--accent);
-  cursor: pointer;
+.total-group {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
 }
 
-.step-text-btn:hover,
-.enable-ring-btn:hover {
+.text-link-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+
+.text-link-btn:hover {
   background: var(--accent-soft);
 }
 
-.step-text-btn.is-muted {
+.text-link-btn.is-muted {
   color: var(--text-tertiary);
 }
 
-.lifecycle-actions {
-  display: flex;
+.enable-ring-btn {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding-top: 4px;
-  border-top: 1px dashed rgba(31, 36, 43, 0.07);
+  gap: 4px;
+  border: 1px dashed var(--accent-border);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+.lifecycle-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-hairline);
 }
 
 .life-btn {
-  flex: 1;
-  height: 26px;
-  border: 1px solid var(--border-hairline);
+  height: 25px;
   border-radius: 6px;
-  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-raised);
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  cursor: pointer;
   transition: all 0.14s ease;
 }
 
@@ -614,13 +691,13 @@ async function removeProgressRing(): Promise<void> {
   color: var(--text-primary);
 }
 
-.life-btn.is-done-btn:hover {
+.life-btn.is-done:hover {
   background: var(--success-soft);
-  border-color: rgba(70, 131, 103, 0.28);
+  border-color: var(--success-border);
   color: var(--success);
 }
 
-.life-btn.is-drop-btn:hover {
+.life-btn.is-drop:hover {
   background: var(--danger-soft);
   border-color: var(--danger-border);
   color: var(--danger);

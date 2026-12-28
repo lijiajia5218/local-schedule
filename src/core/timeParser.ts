@@ -279,7 +279,11 @@ export function resolveEditedMemo(draft: string, originalDraft: string): EditedM
   if (isBlankOrBarePrefix(draft)) {
     return { action: 'blank' };
   }
-  if (draft.trim() === originalDraft.trim()) {
+  if (
+    draft.trim() === originalDraft.trim() ||
+    normalizeMemoBulletInput(draft).value.trim() ===
+      normalizeMemoBulletInput(originalDraft).value.trim()
+  ) {
     return { action: 'unchanged' };
   }
   const parsed = parseMemoLine(draft);

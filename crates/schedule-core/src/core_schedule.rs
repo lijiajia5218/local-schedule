@@ -230,6 +230,15 @@ pub struct SyncStatusSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct DateActivitySummary {
+    pub date: String,
+    pub task_count: usize,
+    pub done_task_count: usize,
+    pub memo_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncEntityCounts {
     pub weekly_focus: usize,
     pub daily_task: usize,

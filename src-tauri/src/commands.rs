@@ -6,9 +6,9 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::core_schedule::{
-    AppSettings, BackupPayload, DailyMemo, DailyTask, DayBundle, FirstSyncProbeResult,
-    FirstSyncStrategy, McpConfigInfo, PersistentGoal, SyncResultSummary, SyncStatusSnapshot,
-    WeekBundle, WeeklyFocus,
+    AppSettings, BackupPayload, DailyMemo, DailyTask, DateActivitySummary, DayBundle,
+    FirstSyncProbeResult, FirstSyncStrategy, McpConfigInfo, PersistentGoal, SyncResultSummary,
+    SyncStatusSnapshot, WeekBundle, WeeklyFocus,
 };
 use crate::data_store::DataStore;
 use crate::export_service::{write_json_backup, write_week_markdown};
@@ -39,6 +39,16 @@ pub fn get_week(state: StoreState<'_>, date: String) -> Result<WeekBundle, Strin
 pub fn get_day(state: StoreState<'_>, date: String) -> Result<DayBundle, String> {
     let store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
     store.get_day(&date)
+}
+
+#[tauri::command]
+pub fn list_date_activity(
+    state: StoreState<'_>,
+    start_date: String,
+    end_date: String,
+) -> Result<Vec<DateActivitySummary>, String> {
+    let store = state.lock().map_err(|_| "获取数据库锁失败".to_string())?;
+    store.list_date_activity(&start_date, &end_date)
 }
 
 #[tauri::command]

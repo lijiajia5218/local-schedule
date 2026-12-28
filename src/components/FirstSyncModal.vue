@@ -161,7 +161,7 @@ async function choose(strategy: FirstSyncStrategy): Promise<void> {
   position: fixed;
   inset: 0;
   z-index: 60;
-  background: rgba(24, 28, 35, 0.34);
+  background: var(--backdrop-scrim);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   display: flex;
@@ -308,7 +308,8 @@ async function choose(strategy: FirstSyncStrategy): Promise<void> {
 }
 
 .strategy-item.recommended:hover:not(:disabled) {
-  background: #e3ecf5;
+  background: var(--accent-soft);
+  border-color: var(--accent);
 }
 
 .strategy-item:disabled {
@@ -337,7 +338,7 @@ async function choose(strategy: FirstSyncStrategy): Promise<void> {
   padding: 1px 6px;
   border-radius: var(--radius-pill);
   background: var(--accent);
-  color: #fff;
+  color: var(--bg-surface-raised);
 }
 
 .st-desc {

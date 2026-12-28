@@ -287,7 +287,7 @@ async function confirmRestore(): Promise<void> {
   position: fixed;
   inset: 0;
   z-index: 40;
-  background: rgba(24, 28, 35, 0.28);
+  background: var(--backdrop-scrim);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   display: flex;

@@ -11,10 +11,10 @@ use uuid::Uuid;
 use crate::core_schedule::{
     build_fired_key, compute_free_slots, is_reminder_due_at, parse_time_part,
     validate_goal_status, validate_goal_steps, week_end_of, week_start_of, AppSettings,
-    BackupPayload, DailyMemo, DailyTask, DayBundle, DayFreeSlots, DueMemoReminder,
-    GoogleAccountProfile, PersistentGoal, ScheduleRangeResult, ScheduleRangeSummary,
-    SearchScheduleResult, SyncEntityCounts, SyncSnapshotV1, SyncStateRecord, SyncTombstone,
-    SyncedSettings, UnfinishedItemsResult, WeekBundle, WeeklyFocus,
+    BackupPayload, DailyMemo, DailyTask, DateActivitySummary, DayBundle, DayFreeSlots,
+    DueMemoReminder, GoogleAccountProfile, PersistentGoal, ScheduleRangeResult,
+    ScheduleRangeSummary, SearchScheduleResult, SyncEntityCounts, SyncSnapshotV1, SyncStateRecord,
+    SyncTombstone, SyncedSettings, UnfinishedItemsResult, WeekBundle, WeeklyFocus,
 };
 
 const CURRENT_SCHEMA_VERSION: i64 = 5;
@@ -802,6 +802,91 @@ impl DataStore {
             tasks,
             memos,
         })
+    }
+
+    pub fn list_date_activity(
+        &self,
+        start_date: &str,
+        end_date: &str,
+    ) -> Result<Vec<DateActivitySummary>, String> {
+        let start = NaiveDate::parse_from_str(start_date, "%Y-%m-%d")
+            .map_err(|_| format!("无效起始日期: {}", start_date))?;
+        let end = NaiveDate::parse_from_str(end_date, "%Y-%m-%d")
+            .map_err(|_| format!("无效结束日期: {}", end_date))?;
+        if end < start {
+            return Err("结束日期不能早于起始日期".to_string());
+        }
+        if (end - start).num_days() > MAX_RANGE_DAYS {
+            return Err("单次月度活跃查询区间不能超过 62 天".to_string());
+        }
+
+        let mut by_date: BTreeMap<String, DateActivitySummary> = BTreeMap::new();
+
+        let mut task_stmt = self
+            .conn
+            .prepare(
+                "SELECT task_date, COUNT(*), SUM(CASE WHEN is_done != 0 THEN 1 ELSE 0 END)
+                 FROM daily_task
+                 WHERE task_date >= ?1 AND task_date <= ?2
+                 GROUP BY task_date",
+            )
+            .map_err(|e| format!("查询月度任务统计失败: {}", e))?;
+
+        let task_rows = task_stmt
+            .query_map(params![start_date, end_date], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| format!("读取月度任务统计失败: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析月度任务统计失败: {}", e))?;
+
+        for (date, count, done_count) in task_rows {
+            by_date.insert(
+                date.clone(),
+                DateActivitySummary {
+                    date,
+                    task_count: count.max(0) as usize,
+                    done_task_count: done_count.max(0) as usize,
+                    memo_count: 0,
+                },
+            );
+        }
+
+        let mut memo_stmt = self
+            .conn
+            .prepare(
+                "SELECT memo_date, COUNT(*)
+                 FROM daily_memo
+                 WHERE memo_date >= ?1 AND memo_date <= ?2
+                 GROUP BY memo_date",
+            )
+            .map_err(|e| format!("查询月度备忘统计失败: {}", e))?;
+
+        let memo_rows = memo_stmt
+            .query_map(params![start_date, end_date], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| format!("读取月度备忘统计失败: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析月度备忘统计失败: {}", e))?;
+
+        for (date, count) in memo_rows {
+            let entry = by_date
+                .entry(date.clone())
+                .or_insert_with(|| DateActivitySummary {
+                    date,
+                    task_count: 0,
+                    done_task_count: 0,
+                    memo_count: 0,
+                });
+            entry.memo_count = count.max(0) as usize;
+        }
+
+        Ok(by_date.into_values().collect())
     }
 
     pub fn get_focus_by_id(&self, id: &str) -> Result<Option<WeeklyFocus>, String> {
@@ -3156,6 +3241,89 @@ mod tests {
         // Restore permissions before cleanup
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
         let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_list_date_activity_aggregates_tasks_and_memos_within_range() {
+        let (mut store, dir) = temp_store("date_activity");
+        store
+            .upsert_task(
+                None,
+                "2026-12-21".to_string(),
+                "09:00".to_string(),
+                "10:00".to_string(),
+                "任务一".to_string(),
+                true,
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_task(
+                None,
+                "2026-12-21".to_string(),
+                "11:00".to_string(),
+                "12:00".to_string(),
+                "任务二".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_memo(
+                None,
+                "2026-12-21".to_string(),
+                "备忘一".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_memo(
+                None,
+                "2026-12-25".to_string(),
+                "圣诞备忘".to_string(),
+                Some("18:00".to_string()),
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_memo(
+                None,
+                "2027-01-15".to_string(),
+                "下月备忘".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let summary = store
+            .list_date_activity("2026-11-30", "2027-01-10")
+            .unwrap();
+        assert_eq!(summary.len(), 2);
+        assert_eq!(
+            summary[0],
+            DateActivitySummary {
+                date: "2026-12-21".to_string(),
+                task_count: 2,
+                done_task_count: 1,
+                memo_count: 1,
+            }
+        );
+        assert_eq!(
+            summary[1],
+            DateActivitySummary {
+                date: "2026-12-25".to_string(),
+                task_count: 0,
+                done_task_count: 0,
+                memo_count: 1,
+            }
+        );
+
+        assert!(store.list_date_activity("2026-12-31", "2026-12-01").is_err());
+        assert!(store.list_date_activity("2026-01-01", "2026-06-01").is_err());
+
+        drop(store);
         let _ = fs::remove_dir_all(dir);
     }
 }

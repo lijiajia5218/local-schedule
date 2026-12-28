@@ -129,7 +129,7 @@ function formatClosedDate(iso: string | null): string {
 .drawer-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(24, 28, 34, 0.22);
+  background: var(--backdrop-scrim);
   opacity: 0;
   transition: opacity 0.3s ease;
 }
@@ -147,7 +147,7 @@ function formatClosedDate(iso: string | null): string {
   max-width: 92vw;
   background: var(--bg-canvas);
   border-left: 1px solid var(--border-hairline);
-  box-shadow: -12px 0 36px rgba(24, 28, 34, 0.12);
+  box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
   transform: translateX(100%);
@@ -223,11 +223,11 @@ function formatClosedDate(iso: string | null): string {
 }
 
 .drawer-tab:hover:not(.is-active) {
-  background: rgba(31, 36, 43, 0.04);
+  background: var(--bg-hover);
 }
 
 .drawer-tab.is-active {
-  background: #ffffff;
+  background: var(--bg-surface-raised);
   border-color: var(--border-hairline);
   color: var(--accent);
   font-weight: 600;
@@ -258,7 +258,7 @@ function formatClosedDate(iso: string | null): string {
 .archive-item {
   padding: 13px 14px;
   border-radius: 10px;
-  background: #ffffff;
+  background: var(--bg-surface-raised);
   border: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;

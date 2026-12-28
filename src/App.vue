@@ -1,11 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import {
-  ChevronLeft,
-  ChevronRight,
-  Columns3,
-  HelpCircle,
-} from 'lucide-vue-next';
+import { ChevronLeft, ChevronRight, Columns3, HelpCircle } from 'lucide-vue-next';
 import DayView from '@/components/DayView.vue';
 import EditorialSpine from '@/components/EditorialSpine.vue';
 import ExportModal from '@/components/ExportModal.vue';
@@ -15,7 +10,13 @@ import QuickCaptureIsland from '@/components/QuickCaptureIsland.vue';
 import SettingsModal from '@/components/SettingsModal.vue';
 import UndoToast from '@/components/UndoToast.vue';
 import WeekView from '@/components/WeekView.vue';
-import { formatFullDayLabel, formatWeekRangeLabel, todayStr } from '@/core/dateUtils';
+import {
+  formatFullDayLabel,
+  formatWeekEditorialTitle,
+  getIsoWeekNumber,
+  parseLocalDate,
+  weekStartOf,
+} from '@/core/dateUtils';
 import { isTauriRuntime } from '@/services/scheduleApi';
 import { useGoalStore } from '@/stores/goalStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
@@ -41,30 +42,67 @@ const showSettingsModal = ref(false);
 const showSyntaxGuide = ref(false);
 const syntaxWrapRef = ref<HTMLElement | null>(null);
 let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
+let todayCheckTimer: ReturnType<typeof setInterval> | null = null;
 const unlistenFns: Array<() => void> = [];
 
-const periodLabel = computed(() => {
+const weekTitleParts = computed(() => formatWeekEditorialTitle(store.currentWeekStart));
+
+const periodEyebrow = computed(() => {
+  const today = store.today;
+  const currentWs = weekStartOf(today);
   if (store.viewMode === 'week') {
-    return formatWeekRangeLabel(store.currentWeekStart);
+    const isoW = getIsoWeekNumber(store.currentWeekStart);
+    const diffDays = Math.round(
+      (parseLocalDate(store.currentWeekStart).getTime() - parseLocalDate(currentWs).getTime()) /
+        86_400_000
+    );
+    const diffWeeks = Math.round(diffDays / 7);
+    let rel = '本周';
+    if (diffWeeks === -1) rel = '上周';
+    else if (diffWeeks === 1) rel = '下周';
+    else if (diffWeeks < -1) rel = `${Math.abs(diffWeeks)} 周前`;
+    else if (diffWeeks > 1) rel = `${diffWeeks} 周后`;
+    const prefix = weekTitleParts.value.yearPrefix ? `${weekTitleParts.value.yearPrefix} · ` : '';
+    return `${prefix}WEEK ${isoW} · ${rel}`;
   }
-  return formatFullDayLabel(store.selectedDate);
+  const isoW = getIsoWeekNumber(store.selectedDate);
+  const rel = store.selectedDate === today ? '今天' : store.selectedDate;
+  return `WEEK ${isoW} · ${rel}`;
 });
 
+const dayFullTitle = computed(() => formatFullDayLabel(store.selectedDate));
+
 const isAtToday = computed(() => {
-  const today = todayStr();
+  const today = store.today;
   if (store.viewMode === 'week') {
     return store.weekDays.some((d) => d.date === today);
   }
   return store.selectedDate === today;
 });
 
+function focusQuickCapture(): void {
+  store.triggerCapturePrefill('', store.selectedDate);
+}
+
 function handleWindowFocus(): void {
+  store.refreshToday();
   void sync.notifyWindowFocused();
+}
+
+function handleVisibilityChange(): void {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    store.refreshToday();
+  }
 }
 
 function handleOutsideClick(e: MouseEvent): void {
   const target = e.target as Node | null;
-  if (showSyntaxGuide.value && syntaxWrapRef.value && target && !syntaxWrapRef.value.contains(target)) {
+  if (
+    showSyntaxGuide.value &&
+    syntaxWrapRef.value &&
+    target &&
+    !syntaxWrapRef.value.contains(target)
+  ) {
     showSyntaxGuide.value = false;
   }
 }
@@ -98,13 +136,19 @@ function handleGlobalKeydown(e: KeyboardEvent): void {
     target &&
     (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
 
-  if (!isTyping && (e.metaKey || e.ctrlKey)) {
+  const hasOverlay =
+    goalStore.showArchiveDrawer ||
+    sync.showFirstSyncModal ||
+    showExportModal.value ||
+    showSettingsModal.value;
+
+  if (!isTyping && !hasOverlay && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      store.stepPrev();
+      void store.stepPrev();
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
-      store.stepNext();
+      void store.stepNext();
     }
   }
 }
@@ -118,8 +162,12 @@ onMounted(async () => {
   updateCheckTimer = setTimeout(() => {
     updater.checkForUpdates({ silent: true });
   }, 3000);
+  todayCheckTimer = setInterval(() => {
+    store.refreshToday();
+  }, 60_000);
   window.addEventListener('keydown', handleGlobalKeydown);
   window.addEventListener('focus', handleWindowFocus);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
   document.addEventListener('click', handleOutsideClick);
 
   if (isTauriRuntime()) {
@@ -138,19 +186,25 @@ onMounted(async () => {
         showSettingsModal.value = true;
         updater.checkForUpdates({ silent: false });
       });
-      const unlistenSyncStatus = await listen<SyncStatusSnapshot>('sync-status-changed', (event) => {
-        if (event.payload) {
-          sync.applyStatusUpdate(event.payload);
+      const unlistenSyncStatus = await listen<SyncStatusSnapshot>(
+        'sync-status-changed',
+        (event) => {
+          if (event.payload) {
+            sync.applyStatusUpdate(event.payload);
+          }
         }
-      });
+      );
       const unlistenAuthState = await listen<SyncStatusSnapshot>('auth-state-changed', (event) => {
         if (event.payload) {
           sync.applyStatusUpdate(event.payload);
         }
       });
-      const unlistenSyncData = await listen<SyncDataUpdatedPayload>('sync-data-updated', (event) => {
-        void sync.handleRemoteDataUpdated(event.payload);
-      });
+      const unlistenSyncData = await listen<SyncDataUpdatedPayload>(
+        'sync-data-updated',
+        (event) => {
+          void sync.handleRemoteDataUpdated(event.payload);
+        }
+      );
       const unlistenTraySync = await listen('tray-sync-now', () => {
         if (sync.isSignedIn) {
           void sync.triggerSyncNow();
@@ -178,8 +232,13 @@ onUnmounted(() => {
     clearTimeout(updateCheckTimer);
     updateCheckTimer = null;
   }
+  if (todayCheckTimer) {
+    clearInterval(todayCheckTimer);
+    todayCheckTimer = null;
+  }
   window.removeEventListener('keydown', handleGlobalKeydown);
   window.removeEventListener('focus', handleWindowFocus);
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
   document.removeEventListener('click', handleOutsideClick);
   while (unlistenFns.length > 0) {
     const unlisten = unlistenFns.pop();
@@ -196,49 +255,57 @@ onUnmounted(() => {
     />
 
     <div class="app-canvas">
-      <header class="canvas-utility-bar">
-        <div class="utility-left">
-          <div class="nav-stepper">
+      <header class="editorial-header">
+        <div class="header-heading">
+          <div class="header-eyebrow">{{ periodEyebrow }}</div>
+          <h1 v-if="store.viewMode === 'week'" class="header-title tabular-nums">
+            <span>{{ weekTitleParts.startText }}</span>
+            <em class="title-dash">—</em>
+            <span>{{ weekTitleParts.endText }}</span>
+          </h1>
+          <h1 v-else class="header-title tabular-nums">{{ dayFullTitle }}</h1>
+        </div>
+
+        <div class="header-controls">
+          <div class="stepper-pair">
             <button
               type="button"
               class="stepper-btn"
-              title="上一周期"
+              title="上一周期 (⌘←)"
+              aria-label="上一周期"
               @click="store.stepPrev()"
             >
-              <ChevronLeft :size="14" :stroke-width="2" />
+              <ChevronLeft :size="16" :stroke-width="1.9" />
             </button>
-            <span class="period-label tabular-nums">{{ periodLabel }}</span>
             <button
               type="button"
               class="stepper-btn"
-              :disabled="!store.canStepNext"
-              title="下一周期"
+              title="下一周期 (⌘→)"
+              aria-label="下一周期"
               @click="store.stepNext()"
             >
-              <ChevronRight :size="14" :stroke-width="2" />
+              <ChevronRight :size="16" :stroke-width="1.9" />
             </button>
           </div>
 
           <button
             type="button"
-            class="btn today-btn"
+            class="ghost-pill"
             :class="{ 'is-active': isAtToday }"
             @click="store.goToday()"
           >
             今天
           </button>
-        </div>
 
-        <div class="utility-right">
           <button
             v-if="store.viewMode === 'week'"
             type="button"
-            class="btn weekend-toggle-btn"
-            :class="{ 'is-collapsed': store.hideWeekends }"
-            :title="store.hideWeekends ? '当前 5 天工作日，点击显示 7 天' : '当前 7 天，点击切换 5 天'"
+            class="ghost-pill"
+            :class="{ 'is-active': !store.hideWeekends }"
+            :title="store.hideWeekends ? '当前默认收起周末，点击展开 7 天' : '当前展示 7 天，点击默认收起周末'"
             @click="store.toggleHideWeekends()"
           >
-            <Columns3 :size="13.5" :stroke-width="1.8" />
+            <Columns3 :size="13" :stroke-width="1.8" />
             <span>{{ store.hideWeekends ? '5天' : '7天' }}</span>
           </button>
 
@@ -265,6 +332,11 @@ onUnmounted(() => {
             </button>
           </div>
 
+          <button type="button" class="ghost-pill capture-trigger" @click="focusQuickCapture()">
+            <span>速记</span>
+            <kbd>/</kbd>
+          </button>
+
           <div ref="syntaxWrapRef" class="syntax-wrap">
             <button
               type="button"
@@ -281,19 +353,26 @@ onUnmounted(() => {
               <div class="pop-item">
                 <span class="pop-tag task">待办</span>
                 <code>【】9-10｜周会</code>
-                <span class="pop-extra">支持 10.30-11.30 / 跨天拖拽</span>
+                <span class="pop-extra">支持 10.30-11.30 · 拖至月历跨周改期</span>
               </div>
               <div class="pop-item">
                 <span class="pop-tag memo">备忘</span>
                 <code>- 开会 @9:00</code>
-                <span class="pop-extra">脱离输入框后展示为 ·，@时间可选</span>
+                <span class="pop-extra">自动转为 ·，@时间定时提醒</span>
               </div>
               <div class="pop-item">
                 <span class="pop-tag focus">目标</span>
                 <code>目标：标题 0/3 @月底前</code>
-                <span class="pop-extra">底部速记岛按 / 键随时呼出</span>
+                <span class="pop-extra">或直接将待办/周重点拖入左侧目标区</span>
               </div>
-              <div class="pop-tip">点击列切换焦点 · 双击编辑 · 拖拽跨天调度</div>
+              <div class="pop-shortcuts">
+                <span><kbd>双击</kbd> 原地编辑</span>
+                <span><kbd>⏎</kbd> 续开新行</span>
+                <span><kbd>⌘⏎</kbd> 切换完成</span>
+                <span><kbd>↑↓</kbd> 换行</span>
+                <span><kbd>⌥↑↓</kbd> 备忘排序</span>
+                <span><kbd>⌘⇧←→</kbd> 整行改期</span>
+              </div>
             </div>
           </div>
         </div>
@@ -337,77 +416,107 @@ onUnmounted(() => {
   background: var(--bg-canvas);
 }
 
-.canvas-utility-bar {
+.editorial-header {
   position: relative;
   z-index: 20;
-  height: 44px;
-  padding: 0 20px;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: 12px;
-  background: rgba(246, 245, 241, 0.86);
-  backdrop-filter: saturate(180%) blur(12px);
-  -webkit-backdrop-filter: saturate(180%) blur(12px);
-  border-bottom: 1px solid var(--border-subtle);
+  gap: 20px;
+  padding: 20px 26px 14px;
   flex-shrink: 0;
   user-select: none;
 }
 
-.utility-left,
-.utility-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.header-heading {
+  min-width: 0;
 }
 
-.nav-stepper {
+.header-eyebrow {
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  color: var(--text-tertiary);
+  margin-bottom: 4px;
+}
+
+.header-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 27px;
+  font-weight: 400;
+  letter-spacing: -0.015em;
+  line-height: 1.1;
+  color: var(--text-ink);
+  white-space: nowrap;
+}
+
+.title-dash {
+  font-style: normal;
+  color: var(--text-tertiary);
+  padding: 0 6px;
+}
+
+.header-controls {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.stepper-pair {
   display: inline-flex;
   align-items: center;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-sm);
-  height: 28px;
-  padding: 0 2px;
 }
 
 .stepper-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   border: none;
-  border-radius: var(--radius-xs);
+  border-radius: 8px;
   background: transparent;
   color: var(--text-secondary);
-  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
-.stepper-btn:hover:not(:disabled) {
+.stepper-btn:hover {
   background: var(--bg-hover);
-  color: var(--text-primary);
+  color: var(--text-ink);
 }
 
-.stepper-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
+.ghost-pill {
+  height: 29px;
+  padding: 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
 }
 
-.period-label {
-  padding: 0 8px;
-  font-size: var(--text-base);
-  font-weight: var(--weight-medium);
-  color: var(--text-primary);
-  min-width: 126px;
-  text-align: center;
+.ghost-pill:hover {
+  color: var(--text-ink);
+  border-color: var(--text-muted);
+  background: var(--bg-surface);
 }
 
-.today-btn.is-active,
-.weekend-toggle-btn.is-collapsed {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+.ghost-pill.is-active {
+  background: var(--bg-surface);
+  color: var(--text-ink);
+  border-color: var(--border-strong);
+}
+
+.capture-trigger kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-tertiary);
 }
 
 .segmented {
@@ -415,28 +524,26 @@ onUnmounted(() => {
   align-items: center;
   padding: 2px;
   background: var(--bg-muted);
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
 }
 
 .seg-item {
-  height: 24px;
+  height: 25px;
   padding: 0 11px;
   border: none;
-  border-radius: 5px;
+  border-radius: 7px;
   background: transparent;
   color: var(--text-secondary);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  cursor: pointer;
-  transition: all 0.14s ease;
+  font-size: 12px;
+  font-weight: 500;
+  transition: all 0.16s var(--ease-fluid);
 }
 
 .seg-item.active {
-  background: var(--bg-surface);
-  color: var(--text-primary);
+  background: var(--bg-surface-raised);
+  color: var(--text-ink);
   box-shadow: var(--shadow-xs);
-  font-weight: var(--weight-semibold);
+  font-weight: 600;
 }
 
 .syntax-wrap {
@@ -446,7 +553,7 @@ onUnmounted(() => {
 .help-btn {
   width: 28px;
   height: 28px;
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
 }
 
 .help-btn.is-active {
@@ -458,9 +565,9 @@ onUnmounted(() => {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  width: 318px;
-  padding: 12px 14px;
-  background: var(--bg-surface);
+  width: 348px;
+  padding: 13px 14px;
+  background: var(--bg-surface-raised);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
@@ -489,7 +596,6 @@ onUnmounted(() => {
 .pop-tag.task {
   background: var(--accent-soft);
   color: var(--accent);
-  border: 1px solid var(--accent-border);
 }
 
 .pop-tag.memo {
@@ -500,7 +606,6 @@ onUnmounted(() => {
 .pop-tag.focus {
   background: var(--warning-soft);
   color: var(--warning);
-  border: 1px solid var(--warning-border);
 }
 
 .pop-item code {
@@ -518,11 +623,24 @@ onUnmounted(() => {
   color: var(--text-tertiary);
 }
 
-.pop-tip {
-  padding-top: 6px;
+.pop-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
   font-size: 11px;
   color: var(--text-tertiary);
+}
+
+.pop-shortcuts kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-secondary);
+  margin-right: 2px;
 }
 
 .app-main {
@@ -531,5 +649,15 @@ onUnmounted(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+@media (max-width: 960px) {
+  .editorial-header {
+    padding: 14px 14px 10px;
+    flex-wrap: wrap;
+  }
+  .header-title {
+    font-size: 22px;
+  }
 }
 </style>

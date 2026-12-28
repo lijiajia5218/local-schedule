@@ -1,929 +1,845 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { ArrowLeft, Check, Plus, Trash2 } from 'lucide-vue-next';
+import DayMemosCell from '@/components/DayMemosCell.vue';
+import DocLineEditor from '@/components/DocLineEditor.vue';
+import { addDays, getWeekDates, weekStartOf, type WeekDayMeta } from '@/core/dateUtils';
+import { parsePersistentGoalInput } from '@/core/goalParser';
 import {
-  ArrowLeft,
-  Bell,
-  Check,
-  Clock,
-  StickyNote,
-  Trash2,
-} from 'lucide-vue-next';
-import { useDragReorder } from '@/composables/useDragReorder';
-import { formatFullDayLabel, isWeekendDate, todayStr } from '@/core/dateUtils';
+  computeFreeSlots,
+  computeTimelineLayout,
+  currentClockMinutes,
+  findConflictingTaskIds,
+  getTaskStatusFlags,
+  type FreeSlotItem,
+  type TimelineBlockLayout,
+} from '@/core/scheduleInsights';
 import {
   classifyQuickLine,
-  formatDailyMemoLine,
   formatDailyTaskLine,
   isBlankOrBarePrefix,
   parseShorthandTask,
-  resolveEditedMemo,
 } from '@/core/timeParser';
+import { useGoalStore } from '@/stores/goalStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
-import type { DailyMemo, DailyTask } from '@/types/schedule';
+import type { DailyTask } from '@/types/schedule';
+
+const HOUR_HEIGHT = 56;
+const GOAL_PREFIX_RE = /^(?:目标[:：]|goal[:：])\s*/i;
 
 const store = useScheduleStore();
+const goalStore = useGoalStore();
+const today = computed(() => store.today);
+const isToday = computed(() => store.selectedDate === today.value);
 
-const isToday = computed(() => store.selectedDate === todayStr());
-const isWeekend = computed(() => isWeekendDate(store.selectedDate));
-const fullDateTitle = computed(() => formatFullDayLabel(store.selectedDate));
+const nowMinutes = ref(currentClockMinutes());
+let nowTimer: ReturnType<typeof setInterval> | null = null;
+
+onMounted(() => {
+  nowTimer = setInterval(() => {
+    nowMinutes.value = currentClockMinutes();
+  }, 60_000);
+});
+
+onUnmounted(() => {
+  if (nowTimer) {
+    clearInterval(nowTimer);
+    nowTimer = null;
+  }
+});
 
 const tasks = computed(() => store.selectedDayTasks);
-const memos = computed(() => store.selectedDayMemos);
 const doneCount = computed(() => tasks.value.filter((t) => t.isDone).length);
+const conflictIds = computed(() => findConflictingTaskIds(tasks.value));
 
-const dayTaskListRef = ref<HTMLUListElement | null>(null);
-const dayMemoListRef = ref<HTMLUListElement | null>(null);
-
-const isTaskInlineOpen = ref(false);
-const taskInlineDraft = ref('');
-const taskInlineError = ref('');
-const taskInlineRef = ref<HTMLInputElement | null>(null);
-
-const editingTaskId = ref<string | null>(null);
-const editTaskDraft = ref('');
-const editTaskError = ref('');
-const editTaskRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
-
-const isMemoInlineOpen = ref(false);
-const newMemoText = ref('');
-const newMemoError = ref('');
-const memoInlineRef = ref<HTMLInputElement | null>(null);
-
-const editingMemoId = ref<string | null>(null);
-const editMemoOriginalText = ref('');
-const editMemoText = ref('');
-const editMemoError = ref('');
-const editMemoRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
-
-const {
-  draggingId: draggingTaskId,
-  dropIndicator: taskDropIndicator,
-  onRowPointerDown: onTaskPointerDown,
-} = useDragReorder({
-  getItemIds: () => tasks.value.map((t) => t.id),
-  getRowElements: () =>
-    Array.from(dayTaskListRef.value?.querySelectorAll<HTMLElement>('[data-drag-id]') ?? []),
-  onReorder: (orderedIds) => store.reorderTasks(store.selectedDate, orderedIds),
-  isDisabled: () => editingTaskId.value !== null,
+const dayMeta = computed<WeekDayMeta>(() => {
+  const ws = weekStartOf(store.selectedDate);
+  const found = getWeekDates(ws, today.value).find((d) => d.date === store.selectedDate);
+  if (found) return found;
+  return {
+    date: store.selectedDate,
+    dayOfWeek: 1,
+    weekdayLabel: '周一',
+    shortWeekdayLabel: '周一',
+    dayNum: Number(store.selectedDate.slice(8)),
+    monthNum: Number(store.selectedDate.slice(5, 7)),
+    isWeekend: false,
+    isToday: isToday.value,
+  };
 });
 
-const {
-  draggingId: draggingMemoId,
-  dropIndicator: memoDropIndicator,
-  onRowPointerDown: onMemoPointerDown,
-} = useDragReorder({
-  getItemIds: () => memos.value.map((m) => m.id),
-  getRowElements: () =>
-    Array.from(dayMemoListRef.value?.querySelectorAll<HTMLElement>('[data-drag-id]') ?? []),
-  onReorder: (orderedIds) => store.reorderMemos(store.selectedDate, orderedIds),
-  isDisabled: () => editingMemoId.value !== null,
+const layout = computed(() => computeTimelineLayout(tasks.value, 8, 22));
+
+const hours = computed(() => {
+  const list: number[] = [];
+  const lastSlotHour = Math.min(23, layout.value.endHour);
+  for (let h = layout.value.startHour; h <= lastSlotHour; h += 1) {
+    list.push(h);
+  }
+  return list;
 });
 
-function focusElAtEnd(el: HTMLInputElement | null): void {
-  if (!el) return;
-  el.focus();
-  const len = el.value.length;
-  el.setSelectionRange(len, len);
+const hasMidnightCap = computed(() => layout.value.endHour >= 24);
+
+const nowLineTop = computed<number | null>(() => {
+  if (!isToday.value) return null;
+  const startMin = layout.value.startHour * 60;
+  const endMin = layout.value.endHour * 60;
+  if (nowMinutes.value < startMin || nowMinutes.value > endMin) return null;
+  return 10 + ((nowMinutes.value - startMin) / 60) * HOUR_HEIGHT;
+});
+
+const freeSlots = computed(() =>
+  computeFreeSlots(tasks.value, {
+    dayStartHour: 8,
+    dayEndHour: 22,
+    minDurationMinutes: 30,
+    clampFromMinutes: isToday.value ? nowMinutes.value : undefined,
+  })
+);
+
+const editingTask = ref<DailyTask | null>(null);
+const isAddingTask = ref(false);
+const addInitialLine = ref('【】');
+const addEditorNonce = ref(0);
+const editorSeq = ref(0);
+
+function padHour(h: number): string {
+  return `${String(h).padStart(2, '0')}:00`;
 }
 
-function resolveArrayRef(r: HTMLInputElement | HTMLInputElement[] | null): HTMLInputElement | null {
-  return Array.isArray(r) ? (r[0] ?? null) : r;
+function blockStyle(b: TimelineBlockLayout): Record<string, string> {
+  const startMin = layout.value.startHour * 60;
+  const top = 10 + ((b.startMinutes - startMin) / 60) * HOUR_HEIGHT;
+  const height = Math.max(26, (b.durationMinutes / 60) * HOUR_HEIGHT - 4);
+  const widthPct = 100 / b.colCount;
+  const leftPct = b.colIndex * widthPct;
+  return {
+    top: `${top}px`,
+    height: `${height}px`,
+    left: `calc(${leftPct}% + ${b.colIndex > 0 ? 2 : 0}px)`,
+    width: `calc(${widthPct}% - ${b.colCount > 1 ? 4 : 0}px)`,
+  };
 }
 
-async function openTaskInline(): Promise<void> {
-  if (editingTaskId.value) return;
-  isTaskInlineOpen.value = true;
-  taskInlineDraft.value = '【】';
-  taskInlineError.value = '';
-  await nextTick();
-  focusElAtEnd(taskInlineRef.value);
+function flagsFor(task: DailyTask) {
+  return getTaskStatusFlags(task, today.value, nowMinutes.value, conflictIds.value);
 }
 
-function closeTaskInline(): void {
-  isTaskInlineOpen.value = false;
-  taskInlineDraft.value = '';
-  taskInlineError.value = '';
+function startEditTask(task: DailyTask): void {
+  editorSeq.value += 1;
+  isAddingTask.value = false;
+  editingTask.value = task;
 }
 
-function handleTaskInlineInput(): void {
-  taskInlineError.value = '';
+function openAddForHour(hour: number): void {
+  const clampedHour = Math.max(0, Math.min(23, hour));
+  editorSeq.value += 1;
+  editingTask.value = null;
+  const endHour = Math.min(23, clampedHour + 1);
+  const startLabel = `${String(clampedHour).padStart(2, '0')}:00`;
+  const endLabel = clampedHour >= 23 ? '23:59' : `${String(endHour).padStart(2, '0')}:00`;
+  addInitialLine.value = `【】${startLabel}-${endLabel}｜`;
+  addEditorNonce.value += 1;
+  isAddingTask.value = true;
 }
 
-async function commitTaskInline(keepOpen: boolean): Promise<void> {
-  if (isBlankOrBarePrefix(taskInlineDraft.value)) {
-    closeTaskInline();
-    return;
+function openBlankAdd(): void {
+  editorSeq.value += 1;
+  editingTask.value = null;
+  addInitialLine.value = '【】';
+  addEditorNonce.value += 1;
+  isAddingTask.value = true;
+}
+
+function closeEditor(): void {
+  editorSeq.value += 1;
+  editingTask.value = null;
+  isAddingTask.value = false;
+}
+
+function closeEditorIfSeq(seq: number): void {
+  if (editorSeq.value === seq) {
+    closeEditor();
+  }
+}
+
+async function commitTimelineLine(
+  raw: string,
+  existing: DailyTask | null,
+  targetDate: string,
+  isBlur: boolean
+): Promise<{ ok: boolean; kind?: 'task' | 'memo' | 'goal'; savedTask?: DailyTask; savedMemoId?: string; removed?: boolean }> {
+  if (isBlankOrBarePrefix(raw)) {
+    if (existing && !isBlur) {
+      store.requestDeleteTask(existing);
+    }
+    return { ok: true, removed: true };
   }
 
-  const parsed = parseShorthandTask(taskInlineDraft.value);
+  const trimmed = raw.trim();
+
+  if (GOAL_PREFIX_RE.test(trimmed)) {
+    const rest = trimmed.replace(GOAL_PREFIX_RE, '').trim();
+    const parsedGoal = parsePersistentGoalInput(rest);
+    if (!parsedGoal.ok) {
+      store.pushToast(parsedGoal.error, 'error');
+      return { ok: false };
+    }
+    const goalInput = {
+      title: parsedGoal.title,
+      targetText: parsedGoal.targetText,
+      currentStep: parsedGoal.currentStep,
+      totalSteps: parsedGoal.totalSteps,
+      status: 'active' as const,
+    };
+    if (existing) {
+      await store.convertTaskToGoal(existing, goalInput);
+    } else {
+      const createdGoal = await goalStore.saveGoal(goalInput);
+      store.pushToast(`已添加跨周目标「${createdGoal.title}」`, 'success');
+    }
+    return { ok: true, kind: 'goal', removed: true };
+  }
+
+  const classified = classifyQuickLine(trimmed);
+  if (classified.kind === 'empty') {
+    if (existing && !isBlur) store.requestDeleteTask(existing);
+    return { ok: true, removed: true };
+  }
+  if (classified.kind === 'invalid') {
+    store.pushToast(classified.error, 'error');
+    return { ok: false };
+  }
+  if (classified.kind === 'memo') {
+    const memoInput = {
+      memoDate: targetDate,
+      content: classified.content,
+      reminderTime: classified.reminderTime,
+    };
+    const createdMemo = existing
+      ? await store.convertTaskToMemo(existing, memoInput)
+      : await store.saveMemo(memoInput);
+    return { ok: true, kind: 'memo', savedMemoId: createdMemo.id };
+  }
+
+  const parsed = existing ? parseShorthandTask(trimmed) : classified.parsed;
   if (!parsed.ok) {
-    taskInlineError.value = parsed.error;
-    return;
+    store.pushToast(parsed.error, 'error');
+    return { ok: false };
   }
 
-  await store.saveTask({
-    taskDate: store.selectedDate,
+  const savedTask = await store.saveTask({
+    id: existing?.id,
+    taskDate: targetDate,
     startTime: parsed.startTime,
     endTime: parsed.endTime,
     title: parsed.title,
     isDone: parsed.isDone,
+    sortOrder: existing?.sortOrder,
   });
+  return { ok: true, kind: 'task', savedTask };
+}
 
-  taskInlineError.value = '';
-  if (keepOpen) {
-    taskInlineDraft.value = '【】';
-    await nextTick();
-    focusElAtEnd(taskInlineRef.value);
-  } else {
-    closeTaskInline();
+async function handleEditorSubmit(raw: string, isBlur: boolean): Promise<boolean> {
+  const seq = editorSeq.value;
+  const existing = editingTask.value;
+  const date = store.selectedDate;
+  const res = await commitTimelineLine(raw, existing, date, isBlur);
+  if (!res.ok) {
+    return false;
   }
+  closeEditorIfSeq(seq);
+  return true;
 }
 
-async function handleTaskInlineEnter(): Promise<void> {
-  await commitTaskInline(true);
-}
-
-async function handleTaskInlineBlur(): Promise<void> {
-  if (!isTaskInlineOpen.value) return;
-  await commitTaskInline(false);
-}
-
-async function startEditTask(task: DailyTask): Promise<void> {
-  closeTaskInline();
-  editingTaskId.value = task.id;
-  editTaskDraft.value = formatDailyTaskLine(task);
-  editTaskError.value = '';
-  await nextTick();
-  focusElAtEnd(resolveArrayRef(editTaskRef.value));
-}
-
-function cancelEditTask(): void {
-  editingTaskId.value = null;
-  editTaskDraft.value = '';
-  editTaskError.value = '';
-}
-
-async function handleEditTaskEnter(task: DailyTask): Promise<void> {
-  if (editingTaskId.value !== task.id) return;
-  if (isBlankOrBarePrefix(editTaskDraft.value)) {
-    cancelEditTask();
-    store.requestDeleteTask(task);
-    return;
+async function handleEditorReschedule(raw: string, deltaDays: -1 | 1): Promise<boolean> {
+  const seq = editorSeq.value;
+  const existing = editingTask.value;
+  if (!existing) return false;
+  const date = store.selectedDate;
+  const res = await commitTimelineLine(raw, existing, date, true);
+  if (!res.ok) return false;
+  closeEditorIfSeq(seq);
+  if (res.removed || res.kind === 'goal') return true;
+  const nextDate = addDays(date, deltaDays);
+  if (res.kind === 'memo' && res.savedMemoId) {
+    const memo = store.memosForDate(date).find((m) => m.id === res.savedMemoId);
+    if (memo) await store.moveMemoToDate(memo, nextDate);
+  } else if (res.savedTask) {
+    await store.moveTaskToDate(res.savedTask, nextDate);
   }
-
-  const parsed = parseShorthandTask(editTaskDraft.value);
-  if (!parsed.ok) {
-    editTaskError.value = parsed.error;
-    return;
-  }
-
-  await store.saveTask({
-    id: task.id,
-    taskDate: task.taskDate,
-    startTime: parsed.startTime,
-    endTime: parsed.endTime,
-    title: parsed.title,
-    isDone: parsed.isDone,
-    sortOrder: task.sortOrder,
-  });
-  cancelEditTask();
+  await store.selectDate(nextDate);
+  return true;
 }
 
-async function handleEditTaskBlur(task: DailyTask): Promise<void> {
-  if (editingTaskId.value !== task.id) return;
-  if (isBlankOrBarePrefix(editTaskDraft.value)) {
-    cancelEditTask();
-    return;
-  }
-
-  const parsed = parseShorthandTask(editTaskDraft.value);
-  if (!parsed.ok) {
-    editTaskError.value = parsed.error;
-    return;
-  }
-
-  await store.saveTask({
-    id: task.id,
-    taskDate: task.taskDate,
-    startTime: parsed.startTime,
-    endTime: parsed.endTime,
-    title: parsed.title,
-    isDone: parsed.isDone,
-    sortOrder: task.sortOrder,
-  });
-  cancelEditTask();
+function handleFreeSlotClick(slot: FreeSlotItem): void {
+  store.triggerCapturePrefill(`【】${slot.startTime}-${slot.endTime}｜`, store.selectedDate);
 }
 
-async function openMemoInline(): Promise<void> {
-  if (editingMemoId.value) return;
-  isMemoInlineOpen.value = true;
-  newMemoText.value = '- ';
-  newMemoError.value = '';
-  await nextTick();
-  focusElAtEnd(memoInlineRef.value);
+function formatDurationBadge(mins: number): string {
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (h > 0 && m > 0) return `${h}h${m}m`;
+  if (h > 0) return `${h}h`;
+  return `${m}m`;
 }
 
-function closeMemoInline(): void {
-  isMemoInlineOpen.value = false;
-  newMemoText.value = '';
-  newMemoError.value = '';
+function handleTaskDragStart(task: DailyTask, e: DragEvent): void {
+  if (!e.dataTransfer) return;
+  store.setDraggingTask({ id: task.id, fromDate: task.taskDate });
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData(
+    'application/x-localschedule-task',
+    JSON.stringify({ taskId: task.id, fromDate: task.taskDate })
+  );
 }
 
-function handleNewMemoInput(): void {
-  newMemoError.value = '';
-}
-
-async function commitNewMemo(keepOpen: boolean): Promise<void> {
-  if (isBlankOrBarePrefix(newMemoText.value)) {
-    closeMemoInline();
-    return;
-  }
-
-  const res = classifyQuickLine(newMemoText.value);
-  if (res.kind === 'empty') {
-    closeMemoInline();
-    return;
-  }
-
-  if (res.kind === 'memo') {
-    await store.saveMemo({
-      memoDate: store.selectedDate,
-      content: res.content,
-      reminderTime: res.reminderTime,
-    });
-  } else if (res.kind === 'task' && res.parsed.ok) {
-    await store.saveTask({
-      taskDate: store.selectedDate,
-      startTime: res.parsed.startTime,
-      endTime: res.parsed.endTime,
-      title: res.parsed.title,
-      isDone: res.parsed.isDone,
-    });
-  } else {
-    newMemoError.value =
-      res.kind === 'invalid'
-        ? res.error
-        : res.kind === 'task' && !res.parsed.ok
-          ? res.parsed.error
-          : '请以「· 」或「- 」开头记录备忘';
-    return;
-  }
-
-  newMemoError.value = '';
-  if (keepOpen) {
-    newMemoText.value = '- ';
-    await nextTick();
-    focusElAtEnd(memoInlineRef.value);
-  } else {
-    closeMemoInline();
-  }
-}
-
-async function handleMemoInlineEnter(): Promise<void> {
-  await commitNewMemo(true);
-}
-
-async function handleMemoInlineBlur(): Promise<void> {
-  if (!isMemoInlineOpen.value) return;
-  await commitNewMemo(false);
-}
-
-async function startEditMemo(memo: DailyMemo): Promise<void> {
-  closeMemoInline();
-  const initialLine = formatDailyMemoLine(memo);
-  editingMemoId.value = memo.id;
-  editMemoOriginalText.value = initialLine;
-  editMemoText.value = initialLine;
-  editMemoError.value = '';
-  await nextTick();
-  focusElAtEnd(resolveArrayRef(editMemoRef.value));
-}
-
-function cancelEditMemo(): void {
-  editingMemoId.value = null;
-  editMemoOriginalText.value = '';
-  editMemoText.value = '';
-  editMemoError.value = '';
-}
-
-function handleEditMemoInput(): void {
-  editMemoError.value = '';
-}
-
-async function handleEditMemoEnter(memo: DailyMemo): Promise<void> {
-  if (editingMemoId.value !== memo.id) return;
-  const decision = resolveEditedMemo(editMemoText.value, editMemoOriginalText.value);
-  if (decision.action === 'blank') {
-    cancelEditMemo();
-    store.requestDeleteMemo(memo);
-    return;
-  }
-  if (decision.action === 'unchanged') {
-    cancelEditMemo();
-    return;
-  }
-  if (decision.action === 'error') {
-    editMemoError.value = decision.error;
-    return;
-  }
-
-  await store.saveMemo({
-    id: memo.id,
-    memoDate: memo.memoDate,
-    content: decision.content,
-    reminderTime: decision.reminderTime,
-    sortOrder: memo.sortOrder,
-  });
-  cancelEditMemo();
-}
-
-async function handleEditMemoBlur(memo: DailyMemo): Promise<void> {
-  if (editingMemoId.value !== memo.id) return;
-  const decision = resolveEditedMemo(editMemoText.value, editMemoOriginalText.value);
-  if (decision.action === 'blank' || decision.action === 'unchanged') {
-    cancelEditMemo();
-    return;
-  }
-  if (decision.action === 'error') {
-    editMemoError.value = decision.error;
-    return;
-  }
-
-  await store.saveMemo({
-    id: memo.id,
-    memoDate: memo.memoDate,
-    content: decision.content,
-    reminderTime: decision.reminderTime,
-    sortOrder: memo.sortOrder,
-  });
-  cancelEditMemo();
+function handleTaskDragEnd(): void {
+  store.setDraggingTask(null);
 }
 </script>
 
 <template>
-  <div class="day-view-wrap">
-    <div class="day-view">
-      <div class="day-subheader">
-        <button type="button" class="btn" @click="store.backToWeekView()">
-          <ArrowLeft :size="14" />
-          <span>返回周视图</span>
-        </button>
+  <section class="day-view-wrap">
+    <div class="day-subbar">
+      <button type="button" class="back-week-btn" @click="store.backToWeekView()">
+        <ArrowLeft :size="14" :stroke-width="1.9" />
+        <span>返回周视图</span>
+      </button>
 
-        <div class="day-title-row">
-          <h1 class="day-title tabular-nums">{{ fullDateTitle }}</h1>
-          <span v-if="isToday" class="tag-today">今天</span>
-          <span v-if="isWeekend" class="tag-weekend">周末</span>
-        </div>
+      <span class="day-summary tabular-nums">
+        待办完成 <strong>{{ doneCount }}/{{ tasks.length }}</strong>
+      </span>
 
-        <div v-if="tasks.length > 0" class="progress-wrap">
-          <span class="progress-text tabular-nums">
-            已完成 {{ doneCount }}/{{ tasks.length }}
-          </span>
-          <span class="day-progress-track" aria-hidden="true">
-            <span
-              class="day-progress-fill"
-              :style="{ width: `${Math.round((doneCount / tasks.length) * 100)}%` }"
-            />
-          </span>
-        </div>
+      <button type="button" class="add-task-pill" @click="openBlankAdd()">
+        <Plus :size="13" :stroke-width="2" />
+        <span>新建待办</span>
+      </button>
+    </div>
+
+    <!-- Anchored Inline Editor Bar for Creating or Editing a Timeline Task -->
+    <div v-if="editingTask || isAddingTask" class="timeline-editor-bar">
+      <span class="editor-bar-label">
+        {{ editingTask ? '编辑待办' : '新建待办' }}
+      </span>
+      <div class="editor-bar-input">
+        <DocLineEditor
+          :key="editingTask ? `edit-${editingTask.id}` : `add-${addEditorNonce}`"
+          :initial-value="editingTask ? formatDailyTaskLine(editingTask) : addInitialLine"
+          origin-kind="task"
+          :date="store.selectedDate"
+          :existing-day-tasks="tasks"
+          :self-task-id="editingTask?.id"
+          :is-new="!editingTask"
+          :enable-line-nav="false"
+          placeholder="【】14-15｜评审会议"
+          :on-submit="(raw) => handleEditorSubmit(raw, false)"
+          :on-blur-submit="(raw) => handleEditorSubmit(raw, true)"
+          :on-cancel="closeEditor"
+          :on-reschedule="editingTask ? handleEditorReschedule : undefined"
+          :on-backspace-empty="
+            () => {
+              if (editingTask) store.requestDeleteTask(editingTask);
+              closeEditor();
+            }
+          "
+        />
       </div>
+    </div>
 
-      <!-- 时间段任务卡片：点击空白处直接文档式输入 -->
-      <section class="card" aria-label="时间段任务" @click="openTaskInline()">
-        <div class="card-head" @click.stop="openTaskInline()">
-          <div class="card-title">
-            <Clock :size="15" />
-            <span>时间段任务</span>
-          </div>
-          <span v-if="tasks.length > 0" class="memo-count tabular-nums">{{ tasks.length }} 项</span>
-        </div>
-
-        <ul v-if="tasks.length > 0" ref="dayTaskListRef" class="day-task-list">
-          <li
-            v-for="task in tasks"
-            :key="task.id"
-            :data-drag-id="task.id"
-            class="day-task-row"
-            :class="{
-              'is-done': task.isDone,
-              'is-editing': editingTaskId === task.id,
-              'is-dragging': draggingTaskId === task.id,
-              'drag-over-before': taskDropIndicator?.id === task.id && taskDropIndicator.position === 'before',
-              'drag-over-after': taskDropIndicator?.id === task.id && taskDropIndicator.position === 'after',
-            }"
-            @pointerdown="onTaskPointerDown(task.id, $event)"
-            @click.stop
+    <div class="day-grid-scroll">
+      <div class="day-grid">
+        <!-- Left: Dynamic Hourly Timeline -->
+        <div class="timeline-panel">
+          <div
+            v-for="h in hours"
+            :key="h"
+            class="hour-row"
+            :style="{ height: `${HOUR_HEIGHT}px` }"
+            :title="`点击在 ${padHour(h)} 新建待办`"
+            @click="openAddForHour(h)"
           >
-            <div v-if="editingTaskId === task.id" class="doc-compose full-edit-wrap" data-no-drag>
-              <input
-                ref="editTaskRef"
-                v-model="editTaskDraft"
-                type="text"
-                class="doc-input"
-                :class="{ 'has-error': Boolean(editTaskError) }"
-                placeholder="【】9-10｜任务"
-                @input="editTaskError = ''"
-                @keydown.enter.prevent="handleEditTaskEnter(task)"
-                @keydown.esc.stop="cancelEditTask()"
-                @blur="handleEditTaskBlur(task)"
-              />
-              <p v-if="editTaskError" class="doc-err">{{ editTaskError }}</p>
-            </div>
+            <span class="hour-label tabular-nums">{{ padHour(h) }}</span>
+            <div class="hour-slot" />
+          </div>
 
-            <template v-else>
+          <div v-if="hasMidnightCap" class="hour-row hour-cap-row" aria-hidden="true">
+            <span class="hour-label tabular-nums">24:00</span>
+            <div class="hour-slot" />
+          </div>
+
+          <div class="blocks-layer">
+            <div
+              v-for="b in layout.blocks"
+              :key="b.task.id"
+              draggable="true"
+              class="timeline-block"
+              :class="{
+                'is-done': b.task.isDone,
+                'is-now': flagsFor(b.task).isNow,
+                'is-conflict': flagsFor(b.task).isConflict,
+                'is-short': b.isShort,
+                'is-editing': editingTask?.id === b.task.id,
+              }"
+              :style="blockStyle(b)"
+              title="双击编辑 · 拖动至左侧月历或目标区"
+              @dragstart="handleTaskDragStart(b.task, $event)"
+              @dragend="handleTaskDragEnd"
+              @dblclick.stop="startEditTask(b.task)"
+              @click.stop
+            >
               <button
                 type="button"
-                class="check-box"
-                :class="{ checked: task.isDone }"
-                :title="task.isDone ? '取消完成' : '完成'"
-                :aria-label="task.isDone ? '取消完成' : '标记完成'"
-                @click.stop="store.toggleTaskDone(task)"
+                class="check-box block-check"
+                :class="{ checked: b.task.isDone }"
+                :title="b.task.isDone ? '取消完成' : '标记完成'"
+                @click.stop="store.toggleTaskDone(b.task)"
                 @dblclick.stop
               >
-                <Check v-if="task.isDone" :size="11" :stroke-width="3" />
-                <Check v-else :size="10" :stroke-width="2.5" class="check-preview" />
+                <Check v-if="b.task.isDone" :size="9.5" :stroke-width="3" />
+                <Check v-else :size="8.5" :stroke-width="2.5" class="check-preview" />
               </button>
 
-              <div class="day-task-main" @dblclick.stop="startEditTask(task)">
-                <span class="time-badge tabular-nums">
-                  {{ task.startTime }} - {{ task.endTime }}
-                </span>
-
-                <span class="task-name">
-                  {{ task.title }}
-                </span>
+              <div class="block-body">
+                <span class="block-time tabular-nums">{{ b.task.startTime }}–{{ b.task.endTime }}</span>
+                <span class="block-title">{{ b.task.title }}</span>
               </div>
 
-              <div class="row-actions" @dblclick.stop>
-                <button
-                  type="button"
-                  class="icon-btn check-action"
-                  :class="{ active: task.isDone }"
-                  :title="task.isDone ? '取消完成' : '完成'"
-                  :aria-label="task.isDone ? '取消完成' : '完成'"
-                  @click.stop="store.toggleTaskDone(task)"
-                >
-                  <Check :size="13" :stroke-width="2.4" />
-                </button>
-                <button
-                  type="button"
-                  class="icon-btn danger"
-                  title="删除"
-                  aria-label="删除"
-                  @click.stop="store.requestDeleteTask(task)"
-                >
-                  <Trash2 :size="13" />
-                </button>
-              </div>
-            </template>
-          </li>
-        </ul>
-
-        <div v-if="isTaskInlineOpen" class="doc-compose" @click.stop>
-          <input
-            ref="taskInlineRef"
-            v-model="taskInlineDraft"
-            type="text"
-            class="doc-input"
-            :class="{ 'has-error': Boolean(taskInlineError) }"
-            placeholder="【】9-10｜周会"
-            @input="handleTaskInlineInput()"
-            @keydown.enter.prevent="handleTaskInlineEnter()"
-            @keydown.esc.stop="closeTaskInline()"
-            @blur="handleTaskInlineBlur()"
-          />
-          <p v-if="taskInlineError" class="doc-err">{{ taskInlineError }}</p>
-        </div>
-
-        <div v-else class="ghost-entry">
-          【】9-10｜任务
-        </div>
-      </section>
-
-      <!-- 日备忘卡片：点击空白处直接文档式输入 -->
-      <section class="card" aria-label="日备忘" @click="openMemoInline()">
-        <div class="card-head" @click.stop="openMemoInline()">
-          <div class="card-title">
-            <StickyNote :size="15" />
-            <span>日备忘</span>
-          </div>
-          <span class="memo-count tabular-nums">{{ memos.length }} 条</span>
-        </div>
-
-        <ul v-if="memos.length > 0" ref="dayMemoListRef" class="day-memo-list">
-          <li
-            v-for="memo in memos"
-            :key="memo.id"
-            :data-drag-id="memo.id"
-            class="day-memo-row"
-            :class="{
-              'is-editing': editingMemoId === memo.id,
-              'is-dragging': draggingMemoId === memo.id,
-              'drag-over-before': memoDropIndicator?.id === memo.id && memoDropIndicator.position === 'before',
-              'drag-over-after': memoDropIndicator?.id === memo.id && memoDropIndicator.position === 'after',
-            }"
-            @pointerdown="onMemoPointerDown(memo.id, $event)"
-            @click.stop
-          >
-            <div v-if="editingMemoId === memo.id" class="doc-compose full-edit-wrap" data-no-drag>
-              <input
-                ref="editMemoRef"
-                v-model="editMemoText"
-                type="text"
-                class="doc-input"
-                :class="{ 'has-error': Boolean(editMemoError) }"
-                placeholder="- 备忘内容"
-                @input="handleEditMemoInput()"
-                @keydown.enter.prevent="handleEditMemoEnter(memo)"
-                @keydown.esc.stop="cancelEditMemo()"
-                @blur="handleEditMemoBlur(memo)"
-              />
-              <p v-if="editMemoError" class="doc-err">{{ editMemoError }}</p>
+              <button
+                type="button"
+                class="block-del-btn"
+                title="删除"
+                aria-label="删除"
+                @click.stop="store.requestDeleteTask(b.task)"
+                @dblclick.stop
+              >
+                <Trash2 :size="11.5" />
+              </button>
             </div>
+          </div>
 
-            <template v-else>
-              <span class="bullet">·</span>
-              <span class="memo-content" @dblclick.stop="startEditMemo(memo)">
-                <span>{{ memo.content }}</span>
-                <span
-                  v-if="memo.reminderTime"
-                  class="memo-reminder-badge tabular-nums"
-                  :title="`将于 ${memo.reminderTime} 前提醒`"
-                >
-                  <Bell :size="11" :stroke-width="2.1" />
-                  <span>{{ memo.reminderTime }}</span>
-                </span>
-              </span>
-              <div class="row-actions" @dblclick.stop>
-                <button
-                  type="button"
-                  class="icon-btn danger"
-                  title="删除"
-                  aria-label="删除"
-                  @click.stop="store.requestDeleteMemo(memo)"
-                >
-                  <Trash2 :size="13" />
-                </button>
-              </div>
-            </template>
-          </li>
-        </ul>
-
-        <div v-if="isMemoInlineOpen" class="doc-compose" @click.stop>
-          <input
-            ref="memoInlineRef"
-            v-model="newMemoText"
-            type="text"
-            class="doc-input"
-            :class="{ 'has-error': Boolean(newMemoError) }"
-            placeholder="- 备忘内容"
-            @input="handleNewMemoInput()"
-            @keydown.enter.prevent="handleMemoInlineEnter()"
-            @keydown.esc.stop="closeMemoInline()"
-            @blur="handleMemoInlineBlur()"
+          <div
+            v-if="nowLineTop !== null"
+            class="timeline-nowline"
+            :style="{ top: `${nowLineTop}px` }"
+            aria-hidden="true"
           />
-          <p v-if="newMemoError" class="doc-err">{{ newMemoError }}</p>
         </div>
 
-        <div v-else class="ghost-entry">
-          - 备忘
-        </div>
-      </section>
+        <!-- Right: Free Slots & Memos -->
+        <aside class="day-side">
+          <section class="side-card">
+            <header class="side-card-head">
+              <h4>{{ isToday ? '今日剩余空闲' : '全天空闲时段' }}</h4>
+              <span class="side-hint">点击填入速记</span>
+            </header>
+            <div v-if="freeSlots.length > 0" class="free-slot-list">
+              <button
+                v-for="slot in freeSlots"
+                :key="`${slot.startTime}-${slot.endTime}`"
+                type="button"
+                class="free-slot-chip tabular-nums"
+                :title="`点击排入 ${slot.startTime}-${slot.endTime}`"
+                @click="handleFreeSlotClick(slot)"
+              >
+                <span>{{ slot.startTime }}–{{ slot.endTime }}</span>
+                <small>{{ formatDurationBadge(slot.durationMinutes) }}</small>
+              </button>
+            </div>
+            <div v-else class="side-empty">该时段已排满</div>
+          </section>
+
+          <section class="side-card side-memo-card">
+            <header class="side-card-head">
+              <h4>当日备忘</h4>
+              <span class="side-hint">双击编辑 · 支持 @时间</span>
+            </header>
+            <div class="side-memo-wrap">
+              <DayMemosCell :day="dayMeta" :col-index="0" />
+            </div>
+          </section>
+        </aside>
+      </div>
     </div>
-  </div>
+  </section>
 </template>
 
 <style scoped>
 .day-view-wrap {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
-  padding: 18px 24px 32px;
-}
-
-.day-view {
-  max-width: 960px;
-  margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  padding: 0 26px;
 }
 
-.day-subheader {
+.day-subbar {
   display: flex;
   align-items: center;
   gap: 14px;
-  flex-wrap: wrap;
-}
-
-.day-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.day-title {
-  margin: 0;
-  font-size: var(--text-2xl);
-  font-weight: var(--weight-semibold);
-  letter-spacing: 0.005em;
-  color: var(--text-ink);
-}
-
-.tag-today {
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  padding: 2px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--accent);
-  color: #ffffff;
-}
-
-.tag-weekend {
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  padding: 2px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-muted);
-  color: var(--text-secondary);
-}
-
-.progress-wrap {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.progress-text {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-tertiary);
-}
-
-.day-progress-track {
-  width: 56px;
-  height: 4px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-muted);
-  overflow: hidden;
-}
-
-.day-progress-fill {
-  display: block;
-  height: 100%;
-  border-radius: var(--radius-pill);
-  background: var(--success);
-  transition: width 0.25s cubic-bezier(0.2, 0, 0, 1);
-}
-
-.card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-lg);
-  padding: 18px 22px;
-  box-shadow: var(--shadow-sm);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  cursor: text;
-}
-
-.card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.card-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: var(--text-md);
-  font-weight: var(--weight-semibold);
-  color: var(--text-primary);
-}
-
-.card-title svg {
-  color: var(--accent);
-}
-
-.memo-count {
-  font-size: 12px;
-  color: var(--text-tertiary);
-}
-
-.day-task-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.day-memo-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.day-task-row {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 9px 12px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-task-card);
-  border-left: 3px solid var(--accent-border);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-task-card);
-  cursor: grab;
-  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
-}
-
-.day-memo-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
-  border-radius: var(--radius-sm);
-  cursor: grab;
-  transition: background-color 0.12s ease;
-}
-
-.day-task-row:active,
-.day-memo-row:active {
-  cursor: grabbing;
-}
-
-.day-task-row.is-editing,
-.day-memo-row.is-editing {
-  padding: 0;
-  background: transparent;
-  border: none;
-  box-shadow: none;
-  cursor: default;
-}
-
-.day-task-row:hover:not(.is-editing) {
-  background: #fcfcfd;
-  border-color: var(--accent-border);
-  border-left-color: var(--accent);
-  box-shadow: var(--shadow-xs);
-}
-
-.day-task-row.is-done {
-  background: var(--success-soft);
-  border-color: var(--success-border);
-  border-left-color: var(--success);
-  opacity: 0.88;
-}
-
-.day-task-row.is-done:hover:not(.is-editing) {
-  background: #e5f1eb;
-}
-
-.day-memo-row:hover:not(.is-editing) {
-  background: var(--bg-hover);
-}
-
-.day-task-main {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 1;
-  min-width: 0;
-}
-
-.row-actions {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  opacity: 0;
-  transition: opacity 0.12s ease;
-}
-
-.day-task-row:hover .row-actions,
-.day-memo-row:hover .row-actions {
-  opacity: 1;
-}
-
-.time-badge {
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  padding: 2px 9px;
-  border-radius: var(--radius-xs);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent);
+  margin-bottom: 12px;
   flex-shrink: 0;
 }
 
-.day-task-row.is-done .time-badge {
-  background: rgba(255, 255, 255, 0.68);
-  border-color: transparent;
-  color: var(--text-tertiary);
-  text-decoration: line-through;
+.back-week-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  transition: border-color 0.14s ease, color 0.14s ease;
 }
 
-.task-name {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--text-lg);
-  font-weight: var(--weight-medium);
-  line-height: 1.5;
+.back-week-btn:hover {
+  border-color: var(--border-strong);
   color: var(--text-ink);
 }
 
-.day-task-row.is-done .task-name {
+.day-summary {
+  font-size: 12px;
   color: var(--text-tertiary);
-  font-weight: var(--weight-regular);
-  text-decoration: line-through;
 }
 
-.full-edit-wrap {
-  width: 100%;
+.day-summary strong {
+  color: var(--text-ink);
+  font-weight: 600;
 }
 
-.bullet {
+.add-task-pill {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.add-task-pill:hover {
+  border-color: var(--accent);
   color: var(--accent);
-  font-weight: var(--weight-semibold);
-  font-size: 18px;
-  line-height: 1;
+  background: var(--accent-soft);
 }
 
-.memo-content {
+.timeline-editor-bar {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-border);
+  flex-shrink: 0;
+}
+
+.editor-bar-label {
+  padding-top: 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.editor-bar-input {
   flex: 1;
   min-width: 0;
-  font-size: var(--text-md);
-  line-height: 1.6;
-  color: var(--text-memo);
-  display: inline-flex;
-  flex-wrap: wrap;
+}
+
+.day-grid-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 92px;
+}
+
+.day-grid {
+  display: grid;
+  grid-template-columns: 1fr 310px;
+  gap: 18px;
+  align-items: start;
+}
+
+.timeline-panel {
+  position: relative;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  padding: 10px 0 14px;
+}
+
+.hour-row {
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  cursor: pointer;
+}
+
+.hour-row.hour-cap-row {
+  height: 0;
+  cursor: default;
+  pointer-events: none;
+}
+
+.hour-row:hover .hour-slot {
+  background: var(--bg-hover);
+}
+
+.hour-label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-align: right;
+  padding-right: 12px;
+  transform: translateY(-7px);
+  user-select: none;
+}
+
+.hour-slot {
+  border-top: 1px solid var(--border-hairline);
+  transition: background-color 0.12s ease;
+}
+
+.blocks-layer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 74px;
+  right: 16px;
+  pointer-events: none;
+}
+
+.timeline-block {
+  position: absolute;
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  border-left: 3px solid var(--accent);
+  overflow: hidden;
+  cursor: grab;
+  transition: background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.timeline-block:hover {
+  box-shadow: var(--shadow-xs);
+}
+
+.timeline-block.is-now {
+  background: var(--seal-soft);
+  border-left-color: var(--seal);
+}
+
+.timeline-block.is-conflict {
+  border-left-color: var(--seal);
+}
+
+.timeline-block.is-done {
+  background: var(--success-soft);
+  border-left-color: var(--success);
+}
+
+.timeline-block.is-editing {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.timeline-block.is-short {
+  align-items: center;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.block-check {
+  margin-top: 2px;
+}
+
+.timeline-block.is-short .block-check {
+  margin-top: 0;
+}
+
+.block-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.timeline-block.is-short .block-body {
+  flex-direction: row;
   align-items: center;
   gap: 8px;
 }
 
-.memo-reminder-badge {
+.block-time {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.timeline-block.is-now .block-time,
+.timeline-block.is-conflict .block-time {
+  color: var(--seal);
+}
+
+.timeline-block.is-done .block-time {
+  color: var(--success);
+}
+
+.block-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-ink);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timeline-block.is-done .block-title {
+  color: var(--text-tertiary);
+  text-decoration: line-through;
+}
+
+.block-del-btn {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-tertiary);
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 1px 8px;
-  height: 22px;
-  border-radius: var(--radius-xs);
-  background: var(--warning-soft);
-  border: 1px solid var(--warning-border);
-  color: var(--warning);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-medium);
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
 }
 
-.doc-compose {
-  padding: 7px 10px;
-  border-radius: var(--radius-sm);
+.timeline-block:hover .block-del-btn {
+  opacity: 1;
+}
+
+.block-del-btn:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.timeline-nowline {
+  position: absolute;
+  left: 64px;
+  right: 0;
+  height: 0;
+  border-top: 1.5px solid var(--seal);
+  pointer-events: none;
+}
+
+.timeline-nowline::before {
+  content: '';
+  position: absolute;
+  left: -4px;
+  top: -5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--seal);
+}
+
+/* Right Sidebar Cards */
+.day-side {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.side-card {
   background: var(--bg-surface);
-  border: 1px solid var(--accent-border);
-  box-shadow: 0 0 0 2.5px var(--accent-ring);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  padding: 14px;
 }
 
-.doc-input {
-  width: 100%;
-  border: none;
-  background: transparent;
-  outline: none;
-  font-size: var(--text-md);
-  color: var(--text-primary);
+.side-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 10px;
 }
 
-.doc-input::placeholder {
+.side-card-head h4 {
+  margin: 0;
+  font-size: 11px;
+  letter-spacing: 0.08em;
   color: var(--text-tertiary);
+  font-weight: 500;
 }
 
-.doc-input.has-error {
-  color: var(--danger);
+.side-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
 }
 
-.doc-err {
-  margin: 4px 0 0;
-  font-size: var(--text-sm);
-  color: var(--danger);
+.free-slot-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
-.ghost-entry {
-  padding: 6px 10px;
-  font-size: var(--text-base);
-  color: var(--text-placeholder);
-  user-select: none;
+.free-slot-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--success-soft);
+  color: var(--success);
+  transition: border-color 0.14s ease, transform 0.12s ease;
 }
 
-.card:hover .ghost-entry {
-  color: var(--text-tertiary);
+.free-slot-chip:hover {
+  border-color: var(--success-border);
+  transform: translateY(-1px);
+}
+
+.free-slot-chip small {
+  opacity: 0.78;
+  font-size: 10px;
+}
+
+.side-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.side-memo-wrap :deep(.memo-zone) {
+  border-top: none;
+  padding: 0;
+  min-height: 90px;
+}
+
+@media (max-width: 960px) {
+  .day-view-wrap {
+    padding: 0 14px;
+  }
+  .day-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

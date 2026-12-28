@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue';
-import { Check, Plus, Target, Trash2 } from 'lucide-vue-next';
-import { useDragReorder } from '@/composables/useDragReorder';
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { Check, Plus, Trash2 } from 'lucide-vue-next';
 import {
   formatWeeklyFocusLine,
   isBlankOrBarePrefix,
@@ -16,7 +15,7 @@ const props = defineProps<{
 
 const store = useScheduleStore();
 const items = computed(() => store.focusesForWeek(props.weekStart));
-const focusListRef = ref<HTMLUListElement | null>(null);
+const stripScrollRef = ref<HTMLElement | null>(null);
 
 const isAdding = ref(false);
 const addLineDraft = ref('');
@@ -28,13 +27,89 @@ const editLineDraft = ref('');
 const editLineError = ref('');
 const editLineInput = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
 
-const { draggingId, dropIndicator, onRowPointerDown } = useDragReorder({
-  getItemIds: () => items.value.map((f) => f.id),
-  getRowElements: () =>
-    Array.from(focusListRef.value?.querySelectorAll<HTMLElement>('[data-drag-id]') ?? []),
-  onReorder: (orderedIds) => store.reorderFocuses(props.weekStart, orderedIds),
-  isDisabled: () => editingId.value !== null,
+const draggingId = ref<string | null>(null);
+const dropIndicator = ref<{ id: string; position: 'before' | 'after' } | null>(null);
+
+// Hover popover (Teleported to body so overflow-x never clips it)
+const hoveredItem = ref<WeeklyFocus | null>(null);
+const hoverAnchor = ref<{ left: number; top: number; width: number }>({ left: 0, top: 0, width: 0 });
+let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+let addLockHeld = false;
+let editLockHeld = false;
+let hadInputOnPointerDown = false;
+
+function acquireAddLock(): void {
+  if (!addLockHeld) {
+    addLockHeld = true;
+    store.beginInlineEdit();
+  }
+}
+
+function releaseAddLock(): void {
+  if (addLockHeld) {
+    addLockHeld = false;
+    void store.endInlineEdit();
+  }
+}
+
+function acquireEditLock(): void {
+  if (!editLockHeld) {
+    editLockHeld = true;
+    store.beginInlineEdit();
+  }
+}
+
+function releaseEditLock(): void {
+  if (editLockHeld) {
+    editLockHeld = false;
+    void store.endInlineEdit();
+  }
+}
+
+watch(items, (nextItems) => {
+  if (!hoveredItem.value) return;
+  const latest = nextItems.find((f) => f.id === hoveredItem.value?.id);
+  if (!latest) {
+    clearHover();
+  } else {
+    hoveredItem.value = latest;
+  }
 });
+
+function clearHover(): void {
+  if (hoverTimer) {
+    clearTimeout(hoverTimer);
+    hoverTimer = null;
+  }
+  hoveredItem.value = null;
+}
+
+function handleChipMouseEnter(item: WeeklyFocus, e: MouseEvent): void {
+  if (editingId.value === item.id || draggingId.value) return;
+  const el = e.currentTarget as HTMLElement | null;
+  if (!el) return;
+  clearHover();
+  const rect = el.getBoundingClientRect();
+  hoverTimer = setTimeout(() => {
+    const left = Math.min(Math.max(16, rect.left), window.innerWidth - 340);
+    hoverAnchor.value = { left, top: rect.bottom + 8, width: rect.width };
+    hoveredItem.value = item;
+  }, 180);
+}
+
+function handleChipMouseLeave(): void {
+  clearHover();
+}
+
+function handleWheelScroll(e: WheelEvent): void {
+  const el = stripScrollRef.value;
+  if (!el) return;
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && el.scrollWidth > el.clientWidth) {
+    e.preventDefault();
+    el.scrollLeft += e.deltaY;
+    clearHover();
+  }
+}
 
 function focusElAtEnd(el: HTMLInputElement | null): void {
   if (!el) return;
@@ -48,20 +123,39 @@ function resolveEditInput(): HTMLInputElement | null {
   return Array.isArray(r) ? (r[0] ?? null) : r;
 }
 
-async function openAddForm(): Promise<void> {
-  if (editingId.value) return;
+function handleStripPointerDown(e: PointerEvent): void {
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('.focus-add-box, .focus-edit-box, .focus-add-trigger')) {
+    hadInputOnPointerDown = false;
+    return;
+  }
+  hadInputOnPointerDown = isAdding.value || editingId.value !== null;
+}
+
+async function openAddForm(fromTrigger = false): Promise<void> {
+  if (!fromTrigger && hadInputOnPointerDown) {
+    hadInputOnPointerDown = false;
+    return;
+  }
+  if (editingId.value || isAdding.value) return;
+  clearHover();
   store.setActiveWeek(props.weekStart);
   isAdding.value = true;
   addLineDraft.value = '【】';
   addLineError.value = '';
+  acquireAddLock();
   await nextTick();
   focusElAtEnd(addLineInput.value);
+  if (stripScrollRef.value) {
+    stripScrollRef.value.scrollLeft = stripScrollRef.value.scrollWidth;
+  }
 }
 
 function cancelAdd(): void {
   isAdding.value = false;
   addLineDraft.value = '';
   addLineError.value = '';
+  releaseAddLock();
 }
 
 async function commitAddLine(keepOpen: boolean): Promise<void> {
@@ -94,21 +188,34 @@ async function commitAddLine(keepOpen: boolean): Promise<void> {
   }
 }
 
-async function handleAddLineEnter(): Promise<void> {
+async function handleAddLineEnter(e: KeyboardEvent): Promise<void> {
+  if (e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
   await commitAddLine(true);
 }
 
 async function handleAddLineBlur(): Promise<void> {
   if (!isAdding.value) return;
+  if (
+    typeof document !== 'undefined' &&
+    typeof document.hasFocus === 'function' &&
+    !document.hasFocus()
+  ) {
+    return;
+  }
   await commitAddLine(false);
 }
 
 async function startEdit(item: WeeklyFocus): Promise<void> {
+  clearHover();
   store.setActiveWeek(props.weekStart);
-  cancelAdd();
+  if (isAdding.value) {
+    cancelAdd();
+  }
   editingId.value = item.id;
   editLineDraft.value = formatWeeklyFocusLine(item);
   editLineError.value = '';
+  acquireEditLock();
   await nextTick();
   focusElAtEnd(resolveEditInput());
 }
@@ -117,9 +224,12 @@ function cancelEdit(): void {
   editingId.value = null;
   editLineDraft.value = '';
   editLineError.value = '';
+  releaseEditLock();
 }
 
-async function handleEditEnter(item: WeeklyFocus): Promise<void> {
+async function handleEditEnter(item: WeeklyFocus, e: KeyboardEvent): Promise<void> {
+  if (e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
   if (editingId.value !== item.id) return;
   if (isBlankOrBarePrefix(editLineDraft.value)) {
     cancelEdit();
@@ -147,6 +257,13 @@ async function handleEditEnter(item: WeeklyFocus): Promise<void> {
 
 async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   if (editingId.value !== item.id) return;
+  if (
+    typeof document !== 'undefined' &&
+    typeof document.hasFocus === 'function' &&
+    !document.hasFocus()
+  ) {
+    return;
+  }
   if (isBlankOrBarePrefix(editLineDraft.value)) {
     cancelEdit();
     return;
@@ -155,6 +272,7 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
   const parsed = parseWeeklyFocusLine(editLineDraft.value);
   if (!parsed.ok) {
     editLineError.value = parsed.error;
+    store.pushToast(parsed.error, 'error');
     return;
   }
 
@@ -167,354 +285,476 @@ async function handleEditBlur(item: WeeklyFocus): Promise<void> {
     isDone: parsed.isDone,
     sortOrder: item.sortOrder,
   });
-  cancelEdit();
+  if (editingId.value === item.id) {
+    cancelEdit();
+  }
 }
+
+function handleDeleteFocus(item: WeeklyFocus): void {
+  clearHover();
+  store.requestDeleteFocus(item);
+}
+
+// HTML5 Drag: supports both horizontal reorder AND dragging to left Persistent Goals rail
+function handleDragStart(item: WeeklyFocus, e: DragEvent): void {
+  if (editingId.value === item.id || !e.dataTransfer) return;
+  clearHover();
+  draggingId.value = item.id;
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData(
+    'application/x-localschedule-focus',
+    JSON.stringify({ focusId: item.id, weekStart: item.weekStart })
+  );
+}
+
+function handleDragOver(target: WeeklyFocus, e: DragEvent): void {
+  if (!draggingId.value || draggingId.value === target.id) return;
+  if (!e.dataTransfer?.types.includes('application/x-localschedule-focus')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  const position = e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+  dropIndicator.value = { id: target.id, position };
+}
+
+function handleDragLeave(target: WeeklyFocus): void {
+  if (dropIndicator.value?.id === target.id) {
+    dropIndicator.value = null;
+  }
+}
+
+async function handleDrop(target: WeeklyFocus, e: DragEvent): Promise<void> {
+  if (!draggingId.value) return;
+  e.preventDefault();
+  const sourceId = draggingId.value;
+  const indicator = dropIndicator.value;
+  draggingId.value = null;
+  dropIndicator.value = null;
+
+  if (sourceId === target.id) return;
+  const ids = items.value.map((f) => f.id);
+  const fromIdx = ids.indexOf(sourceId);
+  if (fromIdx === -1) return;
+  ids.splice(fromIdx, 1);
+  let insertIdx = ids.indexOf(target.id);
+  if (insertIdx === -1) return;
+  if (indicator?.position === 'after') insertIdx += 1;
+  ids.splice(insertIdx, 0, sourceId);
+  await store.reorderFocuses(props.weekStart, ids);
+}
+
+function handleDragEnd(): void {
+  draggingId.value = null;
+  dropIndicator.value = null;
+}
+
+onUnmounted(() => {
+  clearHover();
+  releaseAddLock();
+  releaseEditLock();
+});
 </script>
 
 <template>
-  <div class="focus-ribbon" @click="openAddForm()">
-    <span class="focus-tag" @click.stop="openAddForm()">
-      <Target :size="11.5" :stroke-width="2" />
-      <span>周重点</span>
-    </span>
+  <section class="focus-strip-bar" aria-label="本周重点">
+    <div
+      ref="stripScrollRef"
+      class="focus-scroll-row"
+      @wheel="handleWheelScroll"
+      @pointerdown="handleStripPointerDown"
+      @click="openAddForm(false)"
+    >
+      <span class="focus-eyebrow" @click.stop="openAddForm(true)">周重点</span>
 
-    <ul v-if="items.length > 0" ref="focusListRef" class="focus-ribbon-list">
-      <li
-        v-for="item in items"
-        :key="item.id"
-        :data-drag-id="item.id"
-        class="focus-chip-item"
-        :class="{
-          'is-done': item.isDone,
-          'is-editing': editingId === item.id,
-          'is-dragging': draggingId === item.id,
-          'drag-over-before': dropIndicator?.id === item.id && dropIndicator.position === 'before',
-          'drag-over-after': dropIndicator?.id === item.id && dropIndicator.position === 'after',
-        }"
-        @pointerdown="onRowPointerDown(item.id, $event)"
-        @click.stop
-      >
-        <div v-if="editingId === item.id" class="focus-line-box" data-no-drag>
-          <input
-            ref="editLineInput"
-            v-model="editLineDraft"
-            type="text"
-            class="doc-line-input"
-            :class="{ 'has-error': Boolean(editLineError) }"
-            placeholder="【】任务名 @目标时间 - 状态备注"
-            @input="editLineError = ''"
-            @keydown.enter.prevent="handleEditEnter(item)"
-            @keydown.esc.stop="cancelEdit()"
-            @blur="handleEditBlur(item)"
-          />
-          <p v-if="editLineError" class="inline-error">{{ editLineError }}</p>
-        </div>
+      <ul v-if="items.length > 0" class="focus-list">
+        <li
+          v-for="(item, idx) in items"
+          :key="item.id"
+          :draggable="editingId !== item.id"
+          class="focus-chip"
+          :class="{
+            'is-done': item.isDone,
+            'is-editing': editingId === item.id,
+            'is-dragging': draggingId === item.id,
+            'drop-before': dropIndicator?.id === item.id && dropIndicator.position === 'before',
+            'drop-after': dropIndicator?.id === item.id && dropIndicator.position === 'after',
+          }"
+          @dragstart="handleDragStart(item, $event)"
+          @dragover="handleDragOver(item, $event)"
+          @dragleave="handleDragLeave(item)"
+          @drop="handleDrop(item, $event)"
+          @dragend="handleDragEnd"
+          @mouseenter="handleChipMouseEnter(item, $event)"
+          @mouseleave="handleChipMouseLeave"
+          @click.stop
+          @dblclick.stop="editingId !== item.id && startEdit(item)"
+        >
+          <div v-if="editingId === item.id" class="focus-edit-box">
+            <input
+              ref="editLineInput"
+              v-model="editLineDraft"
+              type="text"
+              class="focus-inline-input"
+              :class="{ 'is-error': Boolean(editLineError) }"
+              placeholder="【】周重点 @目标时间 - 状态备注"
+              @input="editLineError = ''"
+              @keydown.enter="handleEditEnter(item, $event)"
+              @keydown.esc.stop="cancelEdit()"
+              @blur="handleEditBlur(item)"
+            />
+            <span v-if="editLineError" class="focus-inline-err">{{ editLineError }}</span>
+          </div>
 
-        <template v-else>
-          <button
-            type="button"
-            class="check-box"
-            :class="{ checked: item.isDone }"
-            :title="item.isDone ? '取消完成' : '完成'"
-            :aria-label="item.isDone ? '取消完成' : '标记完成'"
-            @click.stop="store.toggleFocusDone(item)"
-            @dblclick.stop
-          >
-            <Check v-if="item.isDone" :size="9.5" :stroke-width="3" />
-            <Check v-else :size="8.5" :stroke-width="2.5" class="check-preview" />
-          </button>
+          <template v-else>
+            <button
+              type="button"
+              class="focus-num-btn tabular-nums"
+              :class="{ 'is-done': item.isDone }"
+              :title="item.isDone ? '取消完成' : '标记完成'"
+              @click.stop="store.toggleFocusDone(item)"
+              @dblclick.stop
+            >
+              <Check v-if="item.isDone" :size="11.5" :stroke-width="2.8" />
+              <span v-else>{{ String(idx + 1).padStart(2, '0') }}</span>
+            </button>
 
-          <span class="focus-main" @dblclick.stop="startEdit(item)">
-            <span class="focus-name">{{ item.title }}</span>
-            <span v-if="item.targetText" class="target-chip">{{ item.targetText }}</span>
-            <span v-if="item.statusNote" class="status-note">{{ item.statusNote }}</span>
-          </span>
+            <div class="focus-text-slot">
+              <span class="focus-title">{{ item.title }}</span>
+              <span v-if="item.targetText" class="focus-meta-tag">{{ item.targetText }}</span>
+              <span v-else-if="item.statusNote" class="focus-meta-note">{{ item.statusNote }}</span>
+            </div>
 
-          <button
-            type="button"
-            class="chip-delete-btn"
-            title="删除"
-            aria-label="删除"
-            @click.stop="store.requestDeleteFocus(item)"
-            @dblclick.stop
-          >
-            <Trash2 :size="11" />
-          </button>
-        </template>
-      </li>
-    </ul>
+            <button
+              type="button"
+              class="focus-del-btn"
+              title="删除"
+              aria-label="删除"
+              @click.stop="handleDeleteFocus(item)"
+              @dblclick.stop
+            >
+              <Trash2 :size="11" />
+            </button>
+          </template>
+        </li>
+      </ul>
 
-    <div v-if="isAdding" class="focus-add-inline" @click.stop>
-      <div class="focus-line-box">
+      <div v-if="isAdding" class="focus-add-box" @click.stop>
         <input
           ref="addLineInput"
           v-model="addLineDraft"
           type="text"
-          class="doc-line-input"
-          :class="{ 'has-error': Boolean(addLineError) }"
-          placeholder="【】周重点 @时间 - 备注"
+          class="focus-inline-input"
+          :class="{ 'is-error': Boolean(addLineError) }"
+          placeholder="【】周重点 @目标时间 - 备注"
           @input="addLineError = ''"
-          @keydown.enter.prevent="handleAddLineEnter()"
+          @keydown.enter="handleAddLineEnter($event)"
           @keydown.esc.stop="cancelAdd()"
           @blur="handleAddLineBlur()"
         />
-        <p v-if="addLineError" class="inline-error">{{ addLineError }}</p>
+        <span v-if="addLineError" class="focus-inline-err">{{ addLineError }}</span>
       </div>
+
+      <button v-else type="button" class="focus-add-trigger" @click.stop="openAddForm(true)">
+        <Plus :size="12" :stroke-width="2" />
+        <span>{{ items.length === 0 ? '添加本周重点' : '重点' }}</span>
+      </button>
     </div>
 
-    <button
-      v-else
-      type="button"
-      class="focus-ghost-btn"
-      :class="{ 'is-empty': items.length === 0 }"
-      @click.stop="openAddForm()"
-    >
-      <Plus :size="11.5" :stroke-width="2" />
-      <span>{{ items.length === 0 ? '添加本周重点' : '添加' }}</span>
-    </button>
-  </div>
+    <Teleport to="body">
+      <div
+        v-if="hoveredItem"
+        class="focus-hover-popover"
+        :style="{ left: `${hoverAnchor.left}px`, top: `${hoverAnchor.top}px` }"
+        role="tooltip"
+      >
+        <div class="pop-title" :class="{ 'is-done': hoveredItem.isDone }">
+          {{ hoveredItem.title }}
+        </div>
+        <div v-if="hoveredItem.targetText || hoveredItem.statusNote" class="pop-meta">
+          <span v-if="hoveredItem.targetText" class="pop-target">@{{ hoveredItem.targetText }}</span>
+          <span v-if="hoveredItem.statusNote" class="pop-note">{{ hoveredItem.statusNote }}</span>
+        </div>
+        <div class="pop-hint">双击编辑 · 拖至左侧可转为跨周目标</div>
+      </div>
+    </Teleport>
+  </section>
 </template>
 
 <style scoped>
-.focus-ribbon {
+.focus-strip-bar {
+  position: relative;
+  margin-bottom: 14px;
+  flex-shrink: 0;
+}
+
+.focus-scroll-row {
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-focus-strip);
+  gap: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 2px 4px;
+  scrollbar-width: thin;
   cursor: text;
 }
 
-.focus-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: var(--radius-pill);
-  background: rgba(74, 100, 130, 0.085);
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
+.focus-scroll-row::-webkit-scrollbar {
+  height: 4px;
 }
 
-.focus-ribbon-list {
+.focus-eyebrow {
+  flex-shrink: 0;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--text-tertiary);
+  padding-right: 4px;
+  user-select: none;
+}
+
+.focus-list {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
 }
 
-.focus-chip-item {
-  position: relative;
+.focus-chip {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 26px;
-  padding: 2px 8px 2px 6px;
-  border-radius: var(--radius-pill);
-  border: 1px solid transparent;
-  background: transparent;
+  gap: 8px;
+  height: 34px;
+  max-width: 280px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  transition: border-color 0.16s ease, background-color 0.16s ease, opacity 0.16s ease;
   cursor: grab;
-  transition:
-    background-color 0.16s ease,
-    border-color 0.16s ease,
-    box-shadow 0.16s ease;
 }
 
-.focus-chip-item:active {
-  cursor: grabbing;
+.focus-chip:hover {
+  border-color: var(--border-strong);
 }
 
-.focus-chip-item:hover:not(.is-editing) {
-  background: rgba(255, 255, 255, 0.88);
-  border-color: var(--border-hairline);
-  box-shadow: 0 1px 2px rgba(28, 32, 38, 0.03);
-}
-
-.focus-chip-item.is-editing {
-  padding: 0;
-  border-radius: var(--radius-sm);
+.focus-chip.is-editing {
+  max-width: none;
   cursor: default;
+  padding: 0 4px;
+  border-color: var(--accent);
+  background: var(--bg-surface-raised);
 }
 
-.focus-chip-item .check-box {
-  width: 14px;
-  height: 14px;
+.focus-chip.is-dragging {
+  opacity: 0.4;
+}
+
+.focus-chip.drop-before {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.focus-chip.drop-after {
+  box-shadow: inset -2px 0 0 var(--accent);
+}
+
+.focus-num-btn {
   flex-shrink: 0;
-}
-
-.focus-main {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.focus-name {
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1.4;
-  color: var(--text-ink);
-}
-
-.focus-chip-item.is-done .focus-name {
-  color: var(--text-tertiary);
-  text-decoration: line-through;
-}
-
-.target-chip {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 6px;
-  height: 18px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 10.5px;
-  font-weight: 500;
-}
-
-.focus-chip-item.is-done .target-chip {
-  background: var(--bg-muted);
-  color: var(--text-tertiary);
-  text-decoration: line-through;
-}
-
-.status-note {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 6px;
-  height: 18px;
-  border-radius: var(--radius-pill);
-  background: var(--warning-soft);
-  color: var(--warning);
-  font-size: 10.5px;
-  font-weight: 500;
-}
-
-.status-note::before {
-  content: '';
-  width: 4.5px;
-  height: 4.5px;
-  border-radius: 50%;
-  background: var(--warning);
-}
-
-.focus-chip-item.is-done .status-note {
-  background: var(--bg-muted);
-  color: var(--text-tertiary);
-  text-decoration: line-through;
-}
-
-.focus-chip-item.is-done .status-note::before {
-  background: var(--text-tertiary);
-}
-
-.chip-delete-btn {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 2px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-family: var(--font-display);
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
-  margin-left: 1px;
-  border: none;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--text-muted);
-  opacity: 0;
-  cursor: pointer;
-  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+  transition: color 0.14s ease, background-color 0.14s ease;
 }
 
-.focus-chip-item:hover .chip-delete-btn {
+.focus-num-btn:hover {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.focus-num-btn.is-done {
+  color: var(--success);
+}
+
+.focus-text-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  cursor: text;
+}
+
+.focus-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.focus-chip.is-done .focus-title {
+  color: var(--text-tertiary);
+  text-decoration: line-through;
+  text-decoration-color: var(--text-muted);
+}
+
+.focus-meta-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--warning);
+  white-space: nowrap;
+}
+
+.focus-meta-note {
+  flex-shrink: 0;
+  max-width: 72px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.focus-del-btn {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.focus-chip:hover .focus-del-btn {
   opacity: 1;
 }
 
-.chip-delete-btn:hover {
+.focus-del-btn:hover {
   background: var(--danger-soft);
   color: var(--danger);
 }
 
-.focus-ghost-btn {
+.focus-edit-box,
+.focus-add-box {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  height: 22px;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.focus-inline-input {
+  width: 260px;
+  height: 26px;
   padding: 0 8px;
-  border: 1px dashed transparent;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  color: var(--text-placeholder);
-  font-size: 11.5px;
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.16s ease, color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
-}
-
-.focus-ghost-btn.is-empty {
-  opacity: 0.85;
-}
-
-.focus-ribbon:hover .focus-ghost-btn {
-  opacity: 1;
-  color: var(--text-tertiary);
-}
-
-.focus-ghost-btn:hover {
-  color: var(--accent);
-  border-color: var(--accent-border);
-  background: rgba(255, 255, 255, 0.7);
-}
-
-.focus-add-inline {
-  min-width: 210px;
-  max-width: 340px;
-  flex: 1 1 210px;
-}
-
-.focus-line-box {
-  min-width: 200px;
-  padding: 2px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  border: 1px solid var(--accent-border);
-  box-shadow: 0 0 0 2.5px var(--accent-ring);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.doc-line-input {
-  width: 100%;
-  border: none;
-  background: transparent;
-  padding: 1px 0;
+  border: 1px solid var(--accent);
+  border-radius: 7px;
+  background: var(--bg-surface-raised);
+  color: var(--text-ink);
   font-size: 12.5px;
-  color: var(--text-primary);
   outline: none;
 }
 
-.doc-line-input::placeholder {
-  color: var(--text-tertiary);
+.focus-inline-input.is-error {
+  border-color: var(--seal);
 }
 
-.doc-line-input.has-error {
-  color: var(--danger);
-}
-
-.inline-error {
-  margin: 0;
+.focus-inline-err {
   font-size: 11px;
-  color: var(--danger);
+  color: var(--seal);
+  white-space: nowrap;
+}
+
+.focus-add-trigger {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.focus-add-trigger:hover {
+  border-color: var(--text-muted);
+  color: var(--text-ink);
+  background: var(--bg-surface);
+}
+</style>
+
+<style>
+.focus-hover-popover {
+  position: fixed;
+  z-index: 90;
+  max-width: 320px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface-raised);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-md);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.focus-hover-popover .pop-title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--text-ink);
+  word-break: break-word;
+}
+
+.focus-hover-popover .pop-title.is-done {
+  color: var(--text-tertiary);
+  text-decoration: line-through;
+}
+
+.focus-hover-popover .pop-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.focus-hover-popover .pop-target {
+  color: var(--warning);
+}
+
+.focus-hover-popover .pop-note {
+  color: var(--text-secondary);
+}
+
+.focus-hover-popover .pop-hint {
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  color: var(--text-tertiary);
 }
 </style>

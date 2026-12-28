@@ -77,6 +77,13 @@ export interface DayBundle {
   memos: DailyMemo[];
 }
 
+export interface DateActivitySummary {
+  date: string;
+  taskCount: number;
+  doneTaskCount: number;
+  memoCount: number;
+}
+
 export interface AppSettings {
   dataDir: string;
   dbPath: string;

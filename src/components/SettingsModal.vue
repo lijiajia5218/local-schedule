@@ -12,8 +12,11 @@ import {
   HardDrive,
   LogIn,
   LogOut,
+  Monitor,
+  Moon,
   RefreshCw,
   ShieldCheck,
+  Sun,
   Terminal,
   X,
 } from 'lucide-vue-next';
@@ -25,6 +28,7 @@ import {
 import { isTauriRuntime, scheduleApi } from '@/services/scheduleApi';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import { useSyncStore } from '@/stores/syncStore';
+import { useThemeStore, type ThemePreference } from '@/stores/themeStore';
 import { useUpdaterStore } from '@/stores/updaterStore';
 import type { McpConfigInfo } from '@/types/schedule';
 
@@ -35,7 +39,14 @@ const emit = defineEmits<{
 
 const store = useScheduleStore();
 const sync = useSyncStore();
+const themeStore = useThemeStore();
 const updater = useUpdaterStore();
+
+const themeOptions: Array<{ value: ThemePreference; label: string }> = [
+  { value: 'light', label: '浅色纸面' },
+  { value: 'dark', label: '深色墨炭' },
+  { value: 'system', label: '跟随系统' },
+];
 const dirInput = ref(store.settings.dataDir);
 const leadMinutesInput = ref(store.settings.reminderLeadMinutes);
 const closeToTrayInput = ref(store.settings.closeToTray);
@@ -387,6 +398,31 @@ function jumpToExport(): void {
           </template>
         </div>
 
+        <div class="theme-card">
+          <div class="setting-label">
+            <Sun v-if="!themeStore.isDark" :size="14" />
+            <Moon v-else :size="14" />
+            <span>外观主题</span>
+          </div>
+          <div class="theme-options" role="radiogroup" aria-label="外观主题">
+            <button
+              v-for="opt in themeOptions"
+              :key="opt.value"
+              type="button"
+              role="radio"
+              :aria-checked="themeStore.preference === opt.value"
+              class="theme-opt-btn"
+              :class="{ active: themeStore.preference === opt.value }"
+              @click="themeStore.setTheme(opt.value)"
+            >
+              <Sun v-if="opt.value === 'light'" :size="13" />
+              <Moon v-else-if="opt.value === 'dark'" :size="13" />
+              <Monitor v-else :size="13" />
+              <span>{{ opt.label }}</span>
+            </button>
+          </div>
+        </div>
+
         <div class="reminder-card">
           <div class="setting-label">
             <Bell :size="14" />
@@ -638,7 +674,7 @@ function jumpToExport(): void {
   position: fixed;
   inset: 0;
   z-index: 40;
-  background: rgba(24, 28, 35, 0.28);
+  background: var(--backdrop-scrim);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   display: flex;
@@ -700,6 +736,7 @@ function jumpToExport(): void {
   font-weight: var(--weight-medium);
 }
 
+.theme-card,
 .sync-card,
 .reminder-card,
 .info-card,
@@ -714,6 +751,39 @@ function jumpToExport(): void {
   gap: 10px;
 }
 
+.theme-options {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.theme-opt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  transition: all 0.14s ease;
+}
+
+.theme-opt-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.theme-opt-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+
 .mcp-head {
   display: flex;
   align-items: center;
@@ -722,8 +792,8 @@ function jumpToExport(): void {
 }
 
 .mcp-badge-warn {
-  background: rgba(196, 138, 58, 0.14);
-  color: #a86c1c;
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 
 .mcp-code-block {

@@ -69,14 +69,15 @@ const store = useScheduleStore();
   max-width: 460px;
   padding: 9px 14px;
   border-radius: var(--radius-md);
-  background: #23272f;
-  color: #f6f5f1;
+  background: var(--toast-bg);
+  color: var(--toast-fg);
   font-size: var(--text-base);
   box-shadow: var(--shadow-md);
 }
 
 .toast-item.tone-error {
   background: var(--danger);
+  color: #ffffff;
 }
 
 .toast-msg {
@@ -94,16 +95,16 @@ const store = useScheduleStore();
   padding: 0 9px;
   border: none;
   border-radius: var(--radius-xs);
-  background: rgba(255, 255, 255, 0.14);
-  color: #cbd8e6;
+  background: var(--toast-btn-bg);
+  color: var(--toast-btn-fg);
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
   transition: background-color 0.12s ease, color 0.12s ease;
 }
 
 .undo-btn:hover {
-  background: rgba(255, 255, 255, 0.24);
-  color: #ffffff;
+  background: var(--toast-btn-hover);
+  color: var(--toast-fg);
 }
 
 .undo-bar {
@@ -112,7 +113,7 @@ const store = useScheduleStore();
   bottom: 0;
   height: 2.5px;
   width: 100%;
-  background: #e0b06a;
+  background: var(--warning);
   transform-origin: left center;
   animation: countdown 5s linear forwards;
 }

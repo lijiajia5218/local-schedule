@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { addDays, addWeeks, todayStr, weekStartOf } from '@/core/dateUtils';
+import { useGoalStore } from '@/stores/goalStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
 
 function installMemoryLocalStorage() {
@@ -43,30 +44,157 @@ describe('scheduleStore MVP flows', () => {
     vi.useRealTimers();
   });
 
-  it('loads multi-week window in descending order with hard cap of 1 future week', async () => {
+  it('supports single-week navigation and arbitrary future weeks without hard cap', async () => {
     const store = useScheduleStore();
     await store.init();
 
     const current = weekStartOf(todayStr());
-    expect(store.visibleWeekStarts).toEqual([
-      addWeeks(current, 1),
-      current,
-      addWeeks(current, -1),
-    ]);
-
+    expect(store.visibleWeekStarts).toEqual([current]);
     expect(store.canStepNext).toBe(true);
+
     await store.stepNext();
     expect(store.activeWeekStart).toBe(addWeeks(current, 1));
-    expect(store.canStepNext).toBe(false);
+    expect(store.canStepNext).toBe(true);
 
-    // Hard cap: stepping next past +1w is a no-op
+    // Stepping into arbitrarily far future weeks works cleanly
     await store.stepNext();
-    expect(store.activeWeekStart).toBe(addWeeks(current, 1));
+    expect(store.activeWeekStart).toBe(addWeeks(current, 2));
 
-    await store.loadEarlierWeeks(2);
-    const lastIdx = store.visibleWeekStarts.length - 1;
-    expect(store.visibleWeekStarts[lastIdx - 1]).toBe(addWeeks(current, -2));
-    expect(store.visibleWeekStarts[lastIdx]).toBe(addWeeks(current, -3));
+    const farFuture = addWeeks(current, 10);
+    await store.selectDate(addDays(farFuture, 3));
+    expect(store.activeWeekStart).toBe(farFuture);
+    expect(store.selectedDate).toBe(addDays(farFuture, 3));
+  });
+
+  it('aggregates date activity for mini calendar and promotes tasks to persistent goals with undo', async () => {
+    const store = useScheduleStore();
+    const goalStore = useGoalStore();
+    await store.init();
+    await goalStore.loadGoals();
+
+    const current = weekStartOf(todayStr());
+    const task = await store.saveTask({
+      taskDate: current,
+      startTime: '10:00',
+      endTime: '11:00',
+      title: '长期架构调研',
+      isDone: false,
+    });
+
+    await store.loadDateActivity(current, addDays(current, 6));
+    expect(store.activityByDate[current]?.taskCount).toBeGreaterThanOrEqual(1);
+
+    await store.promoteTaskToGoal(task);
+    expect(store.tasksForDate(current).some((t) => t.id === task.id)).toBe(false);
+    expect(goalStore.activeGoals.some((g) => g.title === '长期架构调研')).toBe(true);
+    expect(store.undoActions).toHaveLength(1);
+
+    // Undo restores original task and removes promoted goal without leaving nested undo entries
+    await store.executeUndoAction(store.undoActions[0].id);
+    expect(store.tasksForDate(current).some((t) => t.title === '长期架构调研')).toBe(true);
+    expect(goalStore.activeGoals.some((g) => g.title === '长期架构调研')).toBe(false);
+    expect(store.undoActions).toHaveLength(0);
+  });
+
+  it('supports atomic task<->memo and goal conversions with clean single-step undo', async () => {
+    const store = useScheduleStore();
+    const goalStore = useGoalStore();
+    await store.init();
+    await goalStore.loadGoals();
+
+    const date = weekStartOf(todayStr());
+    const task = await store.saveTask({
+      taskDate: date,
+      startTime: '13:00',
+      endTime: '14:00',
+      title: '核对预算表',
+      isDone: false,
+    });
+
+    const convertedMemo = await store.convertTaskToMemo(task, {
+      memoDate: date,
+      content: '核对预算表',
+      reminderTime: '13:30',
+    });
+    expect(store.tasksForDate(date).some((t) => t.id === task.id)).toBe(false);
+    expect(store.memosForDate(date).some((m) => m.id === convertedMemo.id)).toBe(true);
+    expect(store.pendingDeletes).toHaveLength(0);
+    expect(store.undoActions).toHaveLength(1);
+
+    await store.executeUndoAction(store.undoActions[0].id);
+    expect(store.memosForDate(date).some((m) => m.id === convertedMemo.id)).toBe(false);
+    expect(store.tasksForDate(date).some((t) => t.title === '核对预算表')).toBe(true);
+    expect(store.undoActions).toHaveLength(0);
+
+    // Memo -> Goal conversion + Undo
+    const memo = await store.saveMemo({ memoDate: date, content: '年度技术复盘' });
+    await store.convertMemoToGoal(memo, {
+      title: '年度技术复盘',
+      currentStep: 0,
+      totalSteps: 3,
+      status: 'active',
+    });
+    expect(store.memosForDate(date).some((m) => m.id === memo.id)).toBe(false);
+    expect(goalStore.activeGoals.some((g) => g.title === '年度技术复盘')).toBe(true);
+    expect(store.undoActions).toHaveLength(1);
+
+    await store.executeUndoAction(store.undoActions[0].id);
+    expect(goalStore.activeGoals.some((g) => g.title === '年度技术复盘')).toBe(false);
+    expect(store.memosForDate(date).some((m) => m.content === '年度技术复盘')).toBe(true);
+    expect(store.undoActions).toHaveLength(0);
+  });
+
+  it('keeps pending-deleted items hidden when loadWeek runs within the 5-second undo window', async () => {
+    const store = useScheduleStore();
+    await store.init();
+
+    const date = weekStartOf(todayStr());
+    const toDelete = await store.saveTask({
+      taskDate: date,
+      startTime: '09:00',
+      endTime: '10:00',
+      title: '即将删除的旧待办',
+      isDone: false,
+    });
+
+    store.requestDeleteTask(toDelete);
+    expect(store.tasksForDate(date).some((t) => t.id === toDelete.id)).toBe(false);
+
+    // Immediately creating another task triggers loadWeek before the 5s delete timer fires
+    await store.saveTask({
+      taskDate: date,
+      startTime: '10:00',
+      endTime: '11:00',
+      title: '紧接着新建的待办',
+      isDone: false,
+    });
+    expect(store.tasksForDate(date).some((t) => t.id === toDelete.id)).toBe(false);
+
+    // After 5s expiry, item is deleted in persistence and still absent after reload
+    await vi.advanceTimersByTimeAsync(5100);
+    await store.loadWeek(date);
+    expect(store.tasksForDate(date).some((t) => t.id === toDelete.id)).toBe(false);
+    expect(store.tasksForDate(date).some((t) => t.title === '紧接着新建的待办')).toBe(true);
+  });
+
+  it('auto-expands weekend when selecting a weekend date and refreshes reactive today across midnight', async () => {
+    vi.setSystemTime(new Date(2026, 10, 25, 23, 50, 0)); // Wed 2026-11-25
+    const store = useScheduleStore();
+    await store.init();
+
+    const wedWeek = weekStartOf(todayStr());
+    const saturday = addDays(wedWeek, 5);
+    expect(store.hideWeekends).toBe(true);
+    expect(store.isWeekWeekendExpanded(wedWeek)).toBe(false);
+
+    await store.selectDate(saturday);
+    expect(store.isWeekWeekendExpanded(wedWeek)).toBe(true);
+
+    // Advance past midnight while app stays resident in tray
+    vi.setSystemTime(new Date(2026, 10, 26, 8, 30, 0)); // Thu 2026-11-26
+    store.refreshToday();
+    expect(store.today).toBe('2026-11-26');
+    expect(store.weekDays.find((d) => d.date === '2026-11-26')?.isToday).toBe(true);
   });
 
   it('sorts daily tasks by startTime and supports Saturday and Sunday identically', async () => {

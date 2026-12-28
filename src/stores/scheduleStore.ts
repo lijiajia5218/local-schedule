@@ -21,33 +21,21 @@ import type {
   BackupPayload,
   DailyMemo,
   DailyTask,
+  DateActivitySummary,
   PendingDeleteItem,
   ToastNotice,
   UndoActionItem,
+  UpsertPersistentGoalInput,
   ViewMode,
   WeekBundle,
   WeeklyFocus,
 } from '@/types/schedule';
 
 const UNDO_WINDOW_MS = 5000;
-const MAX_FUTURE_WEEKS = 1;
 const PREF_HIDE_WEEKENDS_KEY = 'local_schedule_pref_hide_weekends';
 
-function maxAllowedWeekStart(): string {
-  return addWeeks(weekStartOf(todayStr()), MAX_FUTURE_WEEKS);
-}
-
 function buildDefaultWeekWindow(centerWeekStart: string): string[] {
-  const maxWeek = maxAllowedWeekStart();
-  const center = centerWeekStart > maxWeek ? maxWeek : centerWeekStart;
-  const next = addWeeks(center, 1);
-  const prev = addWeeks(center, -1);
-  const result: string[] = [];
-  if (next <= maxWeek) {
-    result.push(next);
-  }
-  result.push(center, prev);
-  return result;
+  return [centerWeekStart];
 }
 
 function readHideWeekendsPref(): boolean {
@@ -64,6 +52,7 @@ export const useScheduleStore = defineStore('schedule', () => {
   const initialToday = todayStr();
   const initialWeek = weekStartOf(initialToday);
 
+  const today = ref<string>(initialToday);
   const viewMode = ref<ViewMode>('week');
   const selectedDate = ref<string>(initialToday);
   const activeWeekStart = ref<string>(initialWeek);
@@ -71,6 +60,11 @@ export const useScheduleStore = defineStore('schedule', () => {
 
   const visibleWeekStarts = ref<string[]>(buildDefaultWeekWindow(initialWeek));
   const weeksByStart = ref<Record<string, WeekBundle>>({});
+  const activityByDate = ref<Record<string, DateActivitySummary>>({});
+  const activeActivityRange = ref<{ startDate: string; endDate: string } | null>(null);
+  const draggingTask = ref<{ id: string; fromDate: string } | null>(null);
+  const capturePrefillSignal = ref<{ text: string; date?: string; seq: number } | null>(null);
+  let capturePrefillSeq = 0;
   const scrollToWeekSignal = ref<{ weekStart: string; seq: number } | null>(null);
   let scrollSeq = 0;
 
@@ -99,15 +93,21 @@ export const useScheduleStore = defineStore('schedule', () => {
   const deleteTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const undoTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  const weekData = computed(() => weeksByStart.value[activeWeekStart.value] ?? null);
-  const weekDays = computed(() => getWeekDates(activeWeekStart.value, todayStr()));
-  const canStepNext = computed(() => {
-    const maxWeek = maxAllowedWeekStart();
-    if (viewMode.value === 'week') {
-      return activeWeekStart.value < maxWeek;
+  function refreshToday(): string {
+    const cur = todayStr();
+    if (today.value !== cur) {
+      today.value = cur;
     }
-    return selectedDate.value < addDays(maxWeek, 6);
-  });
+    return cur;
+  }
+
+  function setDraggingTask(meta: { id: string; fromDate: string } | null): void {
+    draggingTask.value = meta;
+  }
+
+  const weekData = computed(() => weeksByStart.value[activeWeekStart.value] ?? null);
+  const weekDays = computed(() => getWeekDates(activeWeekStart.value, today.value));
+  const canStepNext = computed(() => true);
 
   function toggleHideWeekends(): void {
     hideWeekends.value = !hideWeekends.value;
@@ -125,8 +125,8 @@ export const useScheduleStore = defineStore('schedule', () => {
     const override = expandedWeekendWeeks.value[weekStart];
     if (override !== undefined) return override;
     if (!hideWeekends.value) return true;
-    const today = todayStr();
-    if (weekStartOf(today) === weekStart && isWeekendDate(today)) {
+    const curToday = refreshToday();
+    if (weekStartOf(curToday) === weekStart && isWeekendDate(curToday)) {
       return true;
     }
     return false;
@@ -245,12 +245,24 @@ export const useScheduleStore = defineStore('schedule', () => {
   function focusedDateForWeek(weekStart: string): string {
     const existing = focusedDayByWeek.value[weekStart];
     if (existing) return existing;
-    const today = todayStr();
-    if (weekStartOf(today) === weekStart) return today;
+    const curToday = refreshToday();
+    if (weekStartOf(curToday) === weekStart) return curToday;
     return weekStart;
   }
 
+  function ensureWeekendExpandedForDate(date: string): void {
+    if (!isWeekendDate(date)) return;
+    const ws = weekStartOf(date);
+    if (!isWeekWeekendExpanded(ws)) {
+      expandedWeekendWeeks.value = {
+        ...expandedWeekendWeeks.value,
+        [ws]: true,
+      };
+    }
+  }
+
   function setFocusedDateForWeek(weekStart: string, date: string): void {
+    ensureWeekendExpandedForDate(date);
     focusedDayByWeek.value = {
       ...focusedDayByWeek.value,
       [weekStart]: date,
@@ -264,9 +276,36 @@ export const useScheduleStore = defineStore('schedule', () => {
     scrollToWeekSignal.value = { weekStart, seq: scrollSeq };
   }
 
+  function stripPendingDeletesFromBundle(bundle: WeekBundle): WeekBundle {
+    if (pendingDeletes.value.length === 0) return bundle;
+    const pendingFocusIds = new Set<string>();
+    const pendingTaskIds = new Set<string>();
+    const pendingMemoIds = new Set<string>();
+    for (const p of pendingDeletes.value) {
+      if (p.kind === 'focus') pendingFocusIds.add(p.item.id);
+      else if (p.kind === 'task') pendingTaskIds.add(p.item.id);
+      else pendingMemoIds.add(p.item.id);
+    }
+    return {
+      ...bundle,
+      focuses:
+        pendingFocusIds.size > 0
+          ? bundle.focuses.filter((f) => !pendingFocusIds.has(f.id))
+          : bundle.focuses,
+      tasks:
+        pendingTaskIds.size > 0
+          ? bundle.tasks.filter((t) => !pendingTaskIds.has(t.id))
+          : bundle.tasks,
+      memos:
+        pendingMemoIds.size > 0
+          ? bundle.memos.filter((m) => !pendingMemoIds.has(m.id))
+          : bundle.memos,
+    };
+  }
+
   async function loadWeek(dateInWeek = activeWeekStart.value): Promise<void> {
     const weekStart = weekStartOf(dateInWeek);
-    const bundle = await scheduleApi.getWeek(weekStart);
+    const bundle = stripPendingDeletesFromBundle(await scheduleApi.getWeek(weekStart));
     weeksByStart.value = {
       ...weeksByStart.value,
       [weekStart]: bundle,
@@ -280,7 +319,7 @@ export const useScheduleStore = defineStore('schedule', () => {
       const bundles = await Promise.all(weekStarts.map((w) => scheduleApi.getWeek(w)));
       const nextMap = { ...weeksByStart.value };
       for (const bundle of bundles) {
-        nextMap[bundle.weekStart] = bundle;
+        nextMap[bundle.weekStart] = stripPendingDeletesFromBundle(bundle);
       }
       weeksByStart.value = nextMap;
     } catch (err) {
@@ -290,9 +329,36 @@ export const useScheduleStore = defineStore('schedule', () => {
     }
   }
 
+  function triggerCapturePrefill(text: string, date?: string): void {
+    capturePrefillSeq += 1;
+    capturePrefillSignal.value = { text, date, seq: capturePrefillSeq };
+  }
+
+  async function loadDateActivity(startDate: string, endDate: string): Promise<void> {
+    activeActivityRange.value = { startDate, endDate };
+    try {
+      const list = await scheduleApi.listDateActivity(startDate, endDate);
+      const next: Record<string, DateActivitySummary> = {};
+      for (const item of list) {
+        next[item.date] = item;
+      }
+      activityByDate.value = next;
+    } catch {
+      // keep existing indicators if query fails
+    }
+  }
+
+  async function refreshActiveDateActivity(): Promise<void> {
+    const range = activeActivityRange.value;
+    if (!range) return;
+    await loadDateActivity(range.startDate, range.endDate);
+  }
+
   async function reloadVisibleData(): Promise<void> {
+    const targetWeeks = Array.from(new Set([activeWeekStart.value, ...visibleWeekStarts.value]));
     await Promise.all([
-      loadWeeks(visibleWeekStarts.value),
+      loadWeeks(targetWeeks),
+      refreshActiveDateActivity(),
       scheduleApi
         .getSettings()
         .then((s) => {
@@ -345,43 +411,34 @@ export const useScheduleStore = defineStore('schedule', () => {
   }
 
   async function ensureWeekVisible(weekStart: string): Promise<void> {
-    const maxWeek = maxAllowedWeekStart();
-    const rawTarget = weekStartOf(weekStart);
-    const target = rawTarget > maxWeek ? maxWeek : rawTarget;
-    if (!visibleWeekStarts.value.includes(target)) {
-      const first = visibleWeekStarts.value[0];
-      const last = visibleWeekStarts.value[visibleWeekStarts.value.length - 1];
-      if (first && target === addWeeks(first, 1) && target <= maxWeek) {
-        visibleWeekStarts.value = [target, ...visibleWeekStarts.value];
-      } else if (last && target === addWeeks(last, -1)) {
-        visibleWeekStarts.value = [...visibleWeekStarts.value, target];
-      } else {
-        visibleWeekStarts.value = buildDefaultWeekWindow(target);
-      }
-    }
-    const missing = visibleWeekStarts.value.filter((w) => !weeksByStart.value[w]);
-    if (missing.length > 0) {
-      await loadWeeks(missing);
+    const target = weekStartOf(weekStart);
+    visibleWeekStarts.value = [target];
+    if (!weeksByStart.value[target]) {
+      await loadWeeks([target]);
     }
   }
 
   async function selectDate(date: string): Promise<void> {
-    const maxDate = addDays(maxAllowedWeekStart(), 6);
-    const clampedDate = date > maxDate ? maxDate : date;
-    selectedDate.value = clampedDate;
-    const targetWeek = weekStartOf(clampedDate);
+    ensureWeekendExpandedForDate(date);
+    selectedDate.value = date;
+    const targetWeek = weekStartOf(date);
     activeWeekStart.value = targetWeek;
+    focusedDayByWeek.value = {
+      ...focusedDayByWeek.value,
+      [targetWeek]: date,
+    };
     await ensureWeekVisible(targetWeek);
   }
 
   async function goToday(): Promise<void> {
-    const today = todayStr();
-    const todayWeek = weekStartOf(today);
-    selectedDate.value = today;
+    const curToday = refreshToday();
+    ensureWeekendExpandedForDate(curToday);
+    const todayWeek = weekStartOf(curToday);
+    selectedDate.value = curToday;
     activeWeekStart.value = todayWeek;
     focusedDayByWeek.value = {
       ...focusedDayByWeek.value,
-      [todayWeek]: today,
+      [todayWeek]: curToday,
     };
     await ensureWeekVisible(todayWeek);
     triggerScrollToWeek(todayWeek);
@@ -470,6 +527,7 @@ export const useScheduleStore = defineStore('schedule', () => {
     const weekStart = weekStartOf(saved.taskDate);
     if (!input.id || !weeksByStart.value[weekStart]) {
       await loadWeek(weekStart);
+      void refreshActiveDateActivity();
       return saved;
     }
     const bucket = weeksByStart.value[weekStart];
@@ -479,6 +537,7 @@ export const useScheduleStore = defineStore('schedule', () => {
     } else {
       bucket.tasks.push(saved);
     }
+    void refreshActiveDateActivity();
     return saved;
   }
 
@@ -558,16 +617,219 @@ export const useScheduleStore = defineStore('schedule', () => {
     try {
       const saved = await scheduleApi.moveTaskToDate(task.id, targetDate, targetSortOrder);
       await loadWeeks(sourceWeek === destWeek ? [sourceWeek] : [sourceWeek, destWeek]);
+      void refreshActiveDateActivity();
       if (withUndo) {
-        pushUndoAction(`已移动「${saved.title}」至 ${targetDate}`, async () => {
+        pushUndoAction(`已改期「${saved.title}」至 ${targetDate}`, async () => {
           await scheduleApi.moveTaskToDate(saved.id, prevDate, prevSortOrder);
           await loadWeeks(sourceWeek === destWeek ? [sourceWeek] : [sourceWeek, destWeek]);
+          void refreshActiveDateActivity();
         });
       }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '跨天移动待办失败', 'error');
       await loadWeeks(sourceWeek === destWeek ? [sourceWeek] : [sourceWeek, destWeek]);
     }
+  }
+
+  /**
+   * Upgrades a DailyTask into a PersistentGoal safely:
+   * 1) Persist new PersistentGoal first (aborts without deleting task on error)
+   * 2) Delete original DailyTask (records sync tombstone)
+   * 3) Push 5s composite Undo action to roll back both sides cleanly
+   */
+  async function convertTaskToGoal(
+    task: DailyTask,
+    goalInput: UpsertPersistentGoalInput
+  ): Promise<void> {
+    const goalStore = useGoalStore();
+    const createdGoal = await goalStore.saveGoal(goalInput);
+
+    const sourceWeek = weekStartOf(task.taskDate);
+    try {
+      await scheduleApi.deleteTask(task.id);
+      const bucket = weeksByStart.value[sourceWeek];
+      if (bucket) {
+        bucket.tasks = bucket.tasks.filter((t) => t.id !== task.id);
+      }
+      void refreshActiveDateActivity();
+    } catch (err) {
+      await goalStore.deleteGoalPermanently(createdGoal, false).catch(() => {});
+      pushToast(err instanceof Error ? err.message : '转为跨周目标失败', 'error');
+      throw err;
+    }
+
+    pushUndoAction(`已将「${createdGoal.title}」转为跨周目标`, async () => {
+      await goalStore.deleteGoalPermanently(createdGoal, false);
+      await saveTask({
+        taskDate: task.taskDate,
+        startTime: task.startTime,
+        endTime: task.endTime,
+        title: task.title,
+        isDone: task.isDone,
+        sortOrder: task.sortOrder,
+      });
+    });
+  }
+
+  async function promoteTaskToGoal(task: DailyTask): Promise<void> {
+    const note = `源自 ${task.taskDate} ${task.startTime}-${task.endTime}`;
+    await convertTaskToGoal(task, {
+      title: task.title,
+      note,
+      status: 'active',
+    }).catch(() => {});
+  }
+
+  /**
+   * Upgrades a WeeklyFocus into a PersistentGoal with the same safe 2-step + Undo guarantee.
+   */
+  async function promoteFocusToGoal(focus: WeeklyFocus): Promise<void> {
+    const goalStore = useGoalStore();
+    const createdGoal = await goalStore.saveGoal({
+      title: focus.title,
+      targetText: focus.targetText,
+      note: focus.statusNote ?? '',
+      status: 'active',
+    });
+
+    try {
+      await scheduleApi.deleteFocus(focus.id);
+      const bucket = weeksByStart.value[focus.weekStart];
+      if (bucket) {
+        bucket.focuses = bucket.focuses.filter((f) => f.id !== focus.id);
+      }
+    } catch (err) {
+      await goalStore.deleteGoalPermanently(createdGoal, false).catch(() => {});
+      pushToast(err instanceof Error ? err.message : '转为跨周目标失败', 'error');
+      return;
+    }
+
+    pushUndoAction(`已将周重点「${focus.title}」转为跨周目标`, async () => {
+      await goalStore.deleteGoalPermanently(createdGoal, false);
+      await saveFocus({
+        weekStart: focus.weekStart,
+        title: focus.title,
+        targetText: focus.targetText,
+        statusNote: focus.statusNote,
+        isDone: focus.isDone,
+        sortOrder: focus.sortOrder,
+      });
+    });
+  }
+
+  async function convertTaskToMemo(
+    task: DailyTask,
+    memoInput: Omit<UpsertMemoInput, 'id'>
+  ): Promise<DailyMemo> {
+    const createdMemo = await saveMemo(memoInput);
+    const sourceWeek = weekStartOf(task.taskDate);
+    try {
+      await scheduleApi.deleteTask(task.id);
+      const bucket = weeksByStart.value[sourceWeek];
+      if (bucket) {
+        bucket.tasks = bucket.tasks.filter((t) => t.id !== task.id);
+      }
+      void refreshActiveDateActivity();
+    } catch (err) {
+      await scheduleApi.deleteMemo(createdMemo.id).catch(() => {});
+      const memoWeek = weekStartOf(createdMemo.memoDate);
+      const memoBucket = weeksByStart.value[memoWeek];
+      if (memoBucket) {
+        memoBucket.memos = memoBucket.memos.filter((m) => m.id !== createdMemo.id);
+      }
+      pushToast(err instanceof Error ? err.message : '转为备忘失败', 'error');
+      throw err;
+    }
+
+    pushUndoAction(`已将「${task.title}」转为备忘`, async () => {
+      await scheduleApi.deleteMemo(createdMemo.id);
+      const memoWeek = weekStartOf(createdMemo.memoDate);
+      const memoBucket = weeksByStart.value[memoWeek];
+      if (memoBucket) {
+        memoBucket.memos = memoBucket.memos.filter((m) => m.id !== createdMemo.id);
+      }
+      await saveTask({
+        taskDate: task.taskDate,
+        startTime: task.startTime,
+        endTime: task.endTime,
+        title: task.title,
+        isDone: task.isDone,
+        sortOrder: task.sortOrder,
+      });
+    });
+    return createdMemo;
+  }
+
+  async function convertMemoToGoal(
+    memo: DailyMemo,
+    goalInput: UpsertPersistentGoalInput
+  ): Promise<void> {
+    const goalStore = useGoalStore();
+    const createdGoal = await goalStore.saveGoal(goalInput);
+    const sourceWeek = weekStartOf(memo.memoDate);
+    try {
+      await scheduleApi.deleteMemo(memo.id);
+      const bucket = weeksByStart.value[sourceWeek];
+      if (bucket) {
+        bucket.memos = bucket.memos.filter((m) => m.id !== memo.id);
+      }
+      void refreshActiveDateActivity();
+    } catch (err) {
+      await goalStore.deleteGoalPermanently(createdGoal, false).catch(() => {});
+      pushToast(err instanceof Error ? err.message : '转为跨周目标失败', 'error');
+      throw err;
+    }
+
+    pushUndoAction(`已将备忘「${createdGoal.title}」转为跨周目标`, async () => {
+      await goalStore.deleteGoalPermanently(createdGoal, false);
+      await saveMemo({
+        memoDate: memo.memoDate,
+        content: memo.content,
+        reminderTime: memo.reminderTime,
+        sortOrder: memo.sortOrder,
+      });
+    });
+  }
+
+  async function convertMemoToTask(
+    memo: DailyMemo,
+    taskInput: Omit<UpsertTaskInput, 'id'>
+  ): Promise<DailyTask> {
+    const createdTask = await saveTask(taskInput);
+    const sourceWeek = weekStartOf(memo.memoDate);
+    try {
+      await scheduleApi.deleteMemo(memo.id);
+      const bucket = weeksByStart.value[sourceWeek];
+      if (bucket) {
+        bucket.memos = bucket.memos.filter((m) => m.id !== memo.id);
+      }
+      void refreshActiveDateActivity();
+    } catch (err) {
+      await scheduleApi.deleteTask(createdTask.id).catch(() => {});
+      const taskWeek = weekStartOf(createdTask.taskDate);
+      const taskBucket = weeksByStart.value[taskWeek];
+      if (taskBucket) {
+        taskBucket.tasks = taskBucket.tasks.filter((t) => t.id !== createdTask.id);
+      }
+      pushToast(err instanceof Error ? err.message : '转为待办失败', 'error');
+      throw err;
+    }
+
+    pushUndoAction(`已将备忘转为待办「${createdTask.title}」`, async () => {
+      await scheduleApi.deleteTask(createdTask.id);
+      const taskWeek = weekStartOf(createdTask.taskDate);
+      const taskBucket = weeksByStart.value[taskWeek];
+      if (taskBucket) {
+        taskBucket.tasks = taskBucket.tasks.filter((t) => t.id !== createdTask.id);
+      }
+      await saveMemo({
+        memoDate: memo.memoDate,
+        content: memo.content,
+        reminderTime: memo.reminderTime,
+        sortOrder: memo.sortOrder,
+      });
+    });
+    return createdTask;
   }
 
   async function reorderMemos(date: string, orderedIds: string[]): Promise<void> {
@@ -591,6 +853,13 @@ export const useScheduleStore = defineStore('schedule', () => {
   async function saveMemo(input: UpsertMemoInput): Promise<DailyMemo> {
     const saved = await scheduleApi.upsertMemo(input);
     const weekStart = weekStartOf(saved.memoDate);
+    if (input.id) {
+      for (const [ws, b] of Object.entries(weeksByStart.value)) {
+        if (ws !== weekStart && b.memos.some((m) => m.id === saved.id)) {
+          b.memos = b.memos.filter((m) => m.id !== saved.id);
+        }
+      }
+    }
     const bucket = weeksByStart.value[weekStart];
     if (bucket) {
       const idx = bucket.memos.findIndex((m) => m.id === saved.id);
@@ -602,21 +871,72 @@ export const useScheduleStore = defineStore('schedule', () => {
     } else {
       await loadWeek(weekStart);
     }
-
+    void refreshActiveDateActivity();
     return saved;
+  }
+
+  async function moveMemoToDate(
+    memo: DailyMemo,
+    targetDate: string,
+    withUndo = true
+  ): Promise<void> {
+    if (memo.memoDate === targetDate) return;
+    const prevDate = memo.memoDate;
+    const prevSortOrder = memo.sortOrder;
+    const sourceWeek = weekStartOf(prevDate);
+    const destWeek = weekStartOf(targetDate);
+
+    try {
+      const saved = await scheduleApi.upsertMemo({
+        id: memo.id,
+        memoDate: targetDate,
+        content: memo.content,
+        reminderTime: memo.reminderTime,
+      });
+      await loadWeeks(sourceWeek === destWeek ? [sourceWeek] : [sourceWeek, destWeek]);
+      void refreshActiveDateActivity();
+      if (withUndo) {
+        pushUndoAction(`已改期备忘「${saved.content}」至 ${targetDate}`, async () => {
+          await scheduleApi.upsertMemo({
+            id: saved.id,
+            memoDate: prevDate,
+            content: saved.content,
+            reminderTime: saved.reminderTime,
+            sortOrder: prevSortOrder,
+          });
+          await loadWeeks(sourceWeek === destWeek ? [sourceWeek] : [sourceWeek, destWeek]);
+          void refreshActiveDateActivity();
+        });
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '跨天移动备忘失败', 'error');
+      await loadWeeks(sourceWeek === destWeek ? [sourceWeek] : [sourceWeek, destWeek]);
+    }
   }
 
   function schedulePendingDelete(entry: PendingDeleteItem): void {
     const timer = setTimeout(async () => {
       deleteTimers.delete(entry.pendingId);
       pendingDeletes.value = pendingDeletes.value.filter((p) => p.pendingId !== entry.pendingId);
+      if (entry.kind === 'focus') {
+        const b = weeksByStart.value[entry.item.weekStart];
+        if (b) b.focuses = b.focuses.filter((f) => f.id !== entry.item.id);
+      } else if (entry.kind === 'task') {
+        const b = weeksByStart.value[weekStartOf(entry.item.taskDate)];
+        if (b) b.tasks = b.tasks.filter((t) => t.id !== entry.item.id);
+      } else {
+        const b = weeksByStart.value[weekStartOf(entry.item.memoDate)];
+        if (b) b.memos = b.memos.filter((m) => m.id !== entry.item.id);
+      }
       try {
         if (entry.kind === 'focus') {
           await scheduleApi.deleteFocus(entry.item.id);
         } else if (entry.kind === 'task') {
           await scheduleApi.deleteTask(entry.item.id);
+          void refreshActiveDateActivity();
         } else {
           await scheduleApi.deleteMemo(entry.item.id);
+          void refreshActiveDateActivity();
         }
       } catch (err) {
         pushToast(err instanceof Error ? err.message : '删除持久化失败', 'error');
@@ -748,18 +1068,29 @@ export const useScheduleStore = defineStore('schedule', () => {
     }
     pendingDeletes.value = [];
 
+    for (const [id, timer] of undoTimers.entries()) {
+      clearTimeout(timer);
+      undoTimers.delete(id);
+    }
+    undoActions.value = [];
+    weeksByStart.value = {};
+
     await scheduleApi.restoreJsonBackup(payload);
-    await Promise.all([loadWeeks(visibleWeekStarts.value), useGoalStore().loadGoals()]);
+    await Promise.all([reloadVisibleData(), useGoalStore().loadGoals()]);
     pushToast('已从 JSON 备份恢复全部数据', 'success');
   }
 
   return {
+    today,
     viewMode,
     selectedDate,
     activeWeekStart,
     currentWeekStart,
     visibleWeekStarts,
     weeksByStart,
+    activityByDate,
+    draggingTask,
+    capturePrefillSignal,
     scrollToWeekSignal,
     weekData,
     weekDays,
@@ -790,6 +1121,8 @@ export const useScheduleStore = defineStore('schedule', () => {
     pushToast,
     pushUndoAction,
     executeUndoAction,
+    refreshToday,
+    setDraggingTask,
     init,
     reloadVisibleData,
     isEditingInline,
@@ -798,6 +1131,9 @@ export const useScheduleStore = defineStore('schedule', () => {
     flushPendingDeletes,
     loadWeek,
     loadWeeks,
+    loadDateActivity,
+    refreshActiveDateActivity,
+    triggerCapturePrefill,
     loadEarlierWeeks,
     setActiveWeek,
     selectDate,
@@ -817,7 +1153,14 @@ export const useScheduleStore = defineStore('schedule', () => {
     requestDeleteTask,
     reorderTasks,
     moveTaskToDate,
+    promoteTaskToGoal,
+    promoteFocusToGoal,
+    convertTaskToGoal,
+    convertTaskToMemo,
+    convertMemoToGoal,
+    convertMemoToTask,
     saveMemo,
+    moveMemoToDate,
     requestDeleteMemo,
     reorderMemos,
     undoDelete,

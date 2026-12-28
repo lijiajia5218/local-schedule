@@ -185,6 +185,7 @@ describe('classifyQuickLine', () => {
     expect(legacyLine).toBe('- 开会@9:00');
     expect(resolveEditedMemo('- 开会@9:00', legacyLine)).toEqual({ action: 'unchanged' });
     expect(resolveEditedMemo(' - 开会@9:00 ', legacyLine)).toEqual({ action: 'unchanged' });
+    expect(resolveEditedMemo('· 开会@9:00', legacyLine)).toEqual({ action: 'unchanged' });
 
     // Only when user modifies text does it parse & activate reminder
     expect(resolveEditedMemo('- 开会 @9:00', legacyLine)).toEqual({
