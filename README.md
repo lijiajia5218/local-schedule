@@ -153,3 +153,4 @@ npm run upgrade:mac   # 编译并原地覆盖 /Applications/本地日程.app
 
 - 本地调试构建：需安装 Rust MSVC 工具链、Visual Studio C++ Build Tools 与 WebView2，执行 `npm run build:windows` 生成简体中文 `currentUser` 模式 NSIS 安装包。
 - 自动发版：在 GitHub 仓库 Secrets 中配置 `GOOGLE_OAUTH_CLIENT_ID`、`GOOGLE_OAUTH_CLIENT_SECRET` 与 `TAURI_SIGNING_PRIVATE_KEY` 后，推送 `v*` 标签（如 `git tag v0.8.0 && git push origin v0.8.0`）触发 `.github/workflows/release.yml` 并行打包 macOS 与 Windows 产物及签名清单 `latest.json`。
+- 发版重试时优先选择 Re-run failed jobs。两端签名包分别保存在本次运行的 Actions 产物中，发布任务集齐五个文件后才写入草稿。重试会复用同一提交的草稿，按 SHA-256 跳过一致文件，校验全部六个文件后公开。已发布版本禁止覆盖。若仅线上清单回读失败，请先核对正式版和更新地址。
